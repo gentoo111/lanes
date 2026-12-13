@@ -85,8 +85,8 @@ lanes uncool codex
 When `lanes run --class <class>` picks a lane:
 
 1. Lanes currently in cooldown, or at/above the 5-hour (`90%`) or weekly (`95%`) threshold, are skipped.
-2. Known-available lanes are sorted by **weekly usage ascending** (less-used weekly pools go first).
-3. Ties are broken by the class priority order:
+2. The remaining lanes are tried in the **class priority order** below (or your own order from `config.json`). Put the quota you want burned first at the top: usage percentages are not comparable across plans of different sizes (10% of a large plan can be more work than 80% of a small one).
+3. Set `"sort": "weekly"` in `config.json` (or `LANES_SORT=weekly`) to instead try the lane with the least weekly usage first, ties broken by class order. Default class orders:
    - `hard`: `claude(opus)` → `codex` → `agy-claude(opus)` → `agy-gemini`
    - `bulk`: `agy-gemini` → `codex` → `agy-claude(sonnet)` → `claude(sonnet)`
    - `play`: `agy-gemini` → `agy-claude(sonnet)` → `codex` → `claude(sonnet)`

@@ -85,7 +85,7 @@ lanes uncool codex
 `lanes run --class <class>` 的调度规则：
 
 1. 跳过冷却中的线，以及 5 小时已用 ≥ `90%` 或周已用 ≥ `95%` 的线。
-2. 已知有余量的线按**周已用升序**排列（周余量多的优先）。
+2. 其余的线按**类别优先顺序**依次尝试（可在 `config.json` 里自定）。想先用光哪家的额度，就把它排在最前：不同大小的套餐，百分比没法直接比（大套餐的 10% 可能比小套餐的 80% 还多）。在 `config.json` 里设 `"sort": "weekly"`（或 `LANES_SORT=weekly`）则改为周已用最少的先上。
 3. 周已用相同时按类别默认顺序：
    - `hard`：`claude(opus)` → `codex` → `agy-claude(opus)` → `agy-gemini`
    - `bulk`：`agy-gemini` → `codex` → `agy-claude(sonnet)` → `claude(sonnet)`

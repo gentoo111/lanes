@@ -53,6 +53,7 @@ class Base(unittest.TestCase):
         L.BRUN = str(FAKES / 'brun')
         L.BRUN_DIR = self.tmp / 'brun'
         os.environ['BRUN_DIR'] = str(L.BRUN_DIR)
+        os.environ['LANES_SORT'] = 'weekly'  # most ordering tests below cover weekly mode
         self.prompts = self.tmp / 'prompts'
         self.prompts.mkdir()
         os.environ['FAKE_PROMPTS_DIR'] = str(self.prompts)
@@ -214,6 +215,32 @@ class OrderingTest(Base):
         self.assertEqual(codex[codex.index('-C') + 1], '/tmp/x')
         cl = b('claude', 'opus', '/tmp/x', 'do it', '/tmp/o', 300)
         self.assertEqual(cl, ['claude', '-p', '--model', 'opus', '--dangerously-skip-permissions', 'do it'])
+
+
+class OrderModeTest(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ.pop('LANES_SORT', None)
+
+    def test_default_is_class_order(self):
+        self.readings['claude'] = reading('claude', weekly=1)
+        self.readings['agy-gemini'] = reading('agy-gemini', weekly=80)
+        order, _ = L.plan('bulk', self.states())
+        self.assertEqual(order[0], L.CLASS_ORDER['bulk'][0])
+        self.assertEqual(order, [e for e in L.CLASS_ORDER['bulk']])
+
+    def test_config_order_wins_and_skips_blocked(self):
+        L.CONFIG_PATH.write_text(json.dumps({"sort": "order", "classes": {"hard": [["agy-claude", "opus"], ["agy-gemini", None], ["claude", "opus"]]}}))
+        self.readings['agy-claude'] = reading('agy-claude', five=100)
+        order, skipped = L.plan('hard', self.states())
+        self.assertEqual(order, [('agy-gemini', None), ('claude', 'opus')])
+        self.assertIn(('agy-claude', 'opus'), skipped)
+
+    def test_env_weekly_overrides(self):
+        os.environ['LANES_SORT'] = 'weekly'
+        self.readings['agy-gemini'] = reading('agy-gemini', weekly=80)
+        order, _ = L.plan('bulk', self.states())
+        self.assertNotEqual(order[0], ('agy-gemini', None))
 
 
 class ThresholdTest(Base):

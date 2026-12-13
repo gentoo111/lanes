@@ -156,6 +156,20 @@ def _parse_lane_entry(entry):
     return (lane, tier)
 
 
+def get_sort_mode():
+    """'order' (default): try lanes in class order — put the quota you want burned first.
+    'weekly': among lanes with known quota, least weekly use first. Percentages are not
+    comparable across plans of different sizes, so 'order' is the default."""
+    mode = os.environ.get('LANES_SORT')
+    if not mode:
+        try:
+            data = json.loads(Path(CONFIG_PATH).expanduser().read_text())
+            mode = data.get('sort') if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            mode = None
+    return mode if mode in ('order', 'weekly') else 'order'
+
+
 def get_class_orders():
     """Return class -> [(lane, tier), ...], merging optional ~/.config/lanes/config.json."""
     orders = {k: list(v) for k, v in CLASS_ORDER.items()}
@@ -819,10 +833,13 @@ def plan(cls, states):
             avail.append((lane, tier))
         else:
             unknown.append((lane, tier))
-    avail.sort(key=lambda item: (
-        (0, states[item[0]]['weekly_used']) if states[item[0]]['weekly_used'] is not None else (1, 0.0)
-    ))
-    return avail + unknown, skipped
+    if get_sort_mode() == 'weekly':
+        avail.sort(key=lambda item: (
+            (0, states[item[0]]['weekly_used']) if states[item[0]]['weekly_used'] is not None else (1, 0.0)
+        ))
+        return avail + unknown, skipped
+    ok = set(avail) | set(unknown)
+    return [e for e in orders[cls] if e in ok], skipped
 
 
 def all_states(readings, cooldowns=None):
