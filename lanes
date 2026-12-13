@@ -1150,6 +1150,9 @@ def _run_locked(args, cwd, brief, total, stall):
     readings = get_readings()
     states = all_states(readings)
     queue, skipped = plan(cls, states)
+    prefer = getattr(args, 'prefer', None)
+    if prefer:
+        queue = [q for q in queue if q[0] == prefer] + [q for q in queue if q[0] != prefer]
     if not queue:
         print(f'lanes: no lanes available for class {cls} (all cooling or over limit):')
         print(describe_unavailable(states, order))
@@ -1307,6 +1310,8 @@ def build_parser():
     )
     r.add_argument('--class', dest='cls', required=True, choices=sorted(orders),
                    help='Task class controlling lane priority and model tier (default: hard, bulk, play)')
+    r.add_argument('--prefer', choices=LANES, default=None,
+                   help='Try this lane first if it has quota; still fail over to the rest of the class')
     r.add_argument('--cwd', required=True, help='Working directory for the agent (use a disposable git worktree)')
     r.add_argument('--brief', required=True, help='Path to the prompt/brief file')
     r.add_argument('--name', required=True, help='Run name used for logs, JSONL history, and report files')

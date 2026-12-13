@@ -58,6 +58,8 @@ lanes run \
   -s 300
 ```
 
+Add `--prefer codex` (or any lane) to try that lane first when it has quota; it still fails over to the rest of the class.
+
 Manually cool down or clear cooldown on a lane:
 
 ```bash
