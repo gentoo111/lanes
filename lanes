@@ -1,0 +1,1341 @@
+#!/usr/bin/env python3
+"""lanes: schedule AI coding CLI tasks across claude, codex, agy-gemini, and agy-claude.
+
+Standard library only. Subcommands:
+  lanes status [--json]
+  lanes run --class hard|bulk|play --cwd DIR --brief FILE --name NAME -t SECONDS [-s SECONDS]
+  lanes cool <lane> [--until TIME]
+  lanes uncool <lane>
+
+The headless `claude -p /usage` parsing approach and minimum-interval + backoff
+strategy were inspired by egorpol/claude-orchestrator (MIT,
+skills/delegate/scripts/quota.py) and reimplemented from scratch here.
+"""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = Path(os.environ.get('LANES_STATE_DIR', str(HOME / '.local/state/lanes'))).expanduser()
+CONFIG_PATH = Path(os.environ.get('LANES_CONFIG', str(HOME / '.config/lanes/config.json'))).expanduser()
+BRUN = os.environ.get('LANES_BRUN') or None
+BRUN_DIR = Path(os.environ.get('BRUN_DIR', '/tmp/brun')).expanduser()
+
+DEFAULT_CPA_CONF = Path('/opt/homebrew/etc/cliproxyapi.conf')
+_CPA_CONF_ENV = os.environ.get('LANES_CPA_CONF')
+if _CPA_CONF_ENV is not None:
+    CPA_CONF = Path(_CPA_CONF_ENV).expanduser() if _CPA_CONF_ENV.strip() else None
+else:
+    CPA_CONF = DEFAULT_CPA_CONF if DEFAULT_CPA_CONF.exists() else None
+CPA_BASE = os.environ.get('LANES_CPA_BASE', 'http://127.0.0.1:8317')
+CPA_QUOTA_HOSTS = (
+    'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+    'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary',
+    'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+)
+CPA_UA = 'antigravity/hub/2.23.0 darwin/arm64'
+CPA_AUTH_FAIL_PAUSE = 6 * 3600   # Pause 6h after management key rejection to avoid IP bans
+
+CODEX_APP_SERVER_CMD = ['codex', 'app-server']
+CODEX_RPC_TIMEOUT = 12.0
+
+REFRESH_SECONDS = 180            # Refresh cached readings older than 3 minutes
+CLAUDE_MIN_INTERVAL = 180        # Minimum interval between claude /usage calls
+CLAUDE_BACKOFF = (300, 900, 1800)
+OTHER_FAIL_RETRY = 60            # Minimum retry interval after non-Claude read failure
+STALE_LIMIT = 900                # Readings older than 15 minutes are treated as unknown
+FIVE_H_LIMIT = float(os.environ.get('LANES_5H_LIMIT', '90'))
+WEEKLY_LIMIT = float(os.environ.get('LANES_WEEKLY_LIMIT', '95'))
+DEFAULT_COOL = 3600
+EXIT_ALL_UNAVAILABLE = 75
+
+LANES = ('claude', 'codex', 'agy-gemini', 'agy-claude')
+SOURCES = {'claude': ('claude',), 'codex': ('codex',), 'agy': ('agy-gemini', 'agy-claude')}
+LANE_SOURCE = {lane: src for src, lanes in SOURCES.items() for lane in lanes}
+
+MODELS = {
+    ('claude', 'opus'): 'opus',
+    ('claude', 'sonnet'): 'sonnet',
+    ('agy-claude', 'opus'): os.environ.get('LANES_AGY_OPUS_MODEL', 'claude-opus-5-5-high'),
+    ('agy-claude', 'sonnet'): os.environ.get('LANES_AGY_SONNET_MODEL', 'claude-sonnet-5-5-medium'),
+    ('agy-gemini', None): os.environ.get('LANES_AGY_GEMINI_MODEL', 'gemini-4-neon-medium'),
+    ('codex', None): None,
+}
+CLASS_ORDER = {
+    'hard': [('claude', 'opus'), ('codex', None), ('agy-claude', 'opus'), ('agy-gemini', None)],
+    'bulk': [('agy-gemini', None), ('codex', None), ('agy-claude', 'sonnet'), ('claude', 'sonnet')],
+    'play': [('agy-gemini', None), ('agy-claude', 'sonnet'), ('codex', None), ('claude', 'sonnet')],
+}
+HANDOFF = (
+    'The previous agent stopped partway through after hitting a quota limit. '
+    'Check git status and git log first, then finish the remaining work without starting over.'
+)
+
+
+class QuotaError(Exception):
+    pass
+
+
+def now():
+    return time.time()
+
+
+# ---------------------------------------------------------------- Utilities
+
+def state_dir():
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return STATE_DIR
+
+
+def runs_dir():
+    d = state_dir() / 'runs'
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d
+
+
+def logs_dir():
+    d = state_dir() / 'logs'
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(value, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def file_lock(name, blocking=True):
+    with open(state_dir() / (name + '.lock'), 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _parse_lane_entry(entry):
+    if isinstance(entry, str):
+        lane, tier = entry, None
+    elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+        lane, tier = entry[0], entry[1]
+    elif isinstance(entry, dict) and 'lane' in entry:
+        lane, tier = entry['lane'], entry.get('tier')
+    else:
+        raise ValueError(f'invalid lane entry: {entry!r}')
+    if (lane, tier) not in MODELS:
+        raise ValueError(f'unknown (lane, tier) pair: {(lane, tier)!r}')
+    return (lane, tier)
+
+
+def get_class_orders():
+    """Return class -> [(lane, tier), ...], merging optional ~/.config/lanes/config.json."""
+    orders = {k: list(v) for k, v in CLASS_ORDER.items()}
+    cfg_path = Path(CONFIG_PATH).expanduser() if CONFIG_PATH else None
+    if not cfg_path or not cfg_path.is_file():
+        return orders
+    try:
+        data = json.loads(cfg_path.read_text())
+    except (OSError, ValueError):
+        return orders
+    classes = data.get('classes') if isinstance(data, dict) else None
+    if not isinstance(classes, dict):
+        return orders
+    for cls_name, entries in classes.items():
+        if not isinstance(cls_name, str) or not isinstance(entries, list) or not entries:
+            continue
+        parsed = []
+        valid = True
+        for entry in entries:
+            try:
+                parsed.append(_parse_lane_entry(entry))
+            except ValueError:
+                valid = False
+                break
+        if valid and parsed:
+            orders[cls_name] = parsed
+    return orders
+
+
+def parse_ts(value):
+    """Parse ISO-8601 string or Unix seconds/milliseconds to Unix seconds (float)."""
+    if value is None or value == '':
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v / 1000 if v > 1e11 else v
+    s = str(value).strip()
+    if re.fullmatch(r'\d+(\.\d+)?', s):
+        return parse_ts(float(s))
+    if s.endswith('Z'):
+        s = s[:-1] + '+00:00'
+    try:
+        d = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.astimezone()
+    return d.timestamp()
+
+
+def fmt_time(ts):
+    if not ts:
+        return '-'
+    d = dt.datetime.fromtimestamp(ts)
+    today = dt.datetime.fromtimestamp(now()).date()
+    if d.date() == today:
+        return d.strftime('Today %H:%M')
+    if d.date() == today + dt.timedelta(days=1):
+        return d.strftime('Tomorrow %H:%M')
+    return d.strftime('%m-%d %H:%M')
+
+
+def iso(ts):
+    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec='seconds') if ts else None
+
+
+def disp_width(s):
+    return sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1 for ch in s)
+
+
+def pad(s, width, right=False):
+    gap = ' ' * max(0, width - disp_width(s))
+    return gap + s if right else s + gap
+
+
+def fmt_pct(v):
+    if v is None:
+        return '?'
+    return f'{v:.0f}%'
+
+
+def parse_until(text, ref=None):
+    """Parse --until time: +30m/+2h/+1d/+90s, HH:MM (today or tomorrow), ISO-8601, or Unix seconds."""
+    ref = now() if ref is None else ref
+    s = text.strip()
+    m = re.fullmatch(r'\+?(\d+(?:\.\d+)?)\s*([smhd])', s, re.I)
+    if m:
+        mult = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[m.group(2).lower()]
+        return ref + float(m.group(1)) * mult
+    m = re.fullmatch(r'(\d{1,2}):(\d{2})', s)
+    if m:
+        base = dt.datetime.fromtimestamp(ref)
+        t = base.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        if t.timestamp() <= ref:
+            t += dt.timedelta(days=1)
+        return t.timestamp()
+    if re.fullmatch(r'\d{9,}', s):
+        return float(s)
+    ts = parse_ts(s.replace(' ', 'T', 1) if re.match(r'\d{4}-\d\d-\d\d \d', s) else s)
+    if ts is None:
+        raise ValueError(f'unrecognized time: {text} (use +2h, 14:30, 2026-12-14T09:00, or Unix seconds)')
+    return ts
+
+
+def _terminate_proc(proc, grace=1.0):
+    """Terminate a process started with start_new_session=True, killing its whole process group."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+# ---------------------------------------------------------------- Quota Readers
+
+def empty_window():
+    return {'used': None, 'resets_at': None}
+
+
+def make_reading(lane, source, five=None, weekly=None, extra=None, error=None):
+    return {
+        'lane': lane, 'source': source, 'fetched_at': now(),
+        'ok': error is None,
+        'error': error,
+        'five_hour': five or empty_window(),
+        'weekly': weekly or empty_window(),
+        'extra': extra or [],
+    }
+
+
+def parse_claude_usage(text):
+    """Parse stream-json output from `claude -p /usage`."""
+    report = None
+    for raw in text.splitlines():
+        raw = raw.strip()
+        if not raw.startswith('{'):
+            continue
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(msg, dict) and isinstance(msg.get('usage_report'), dict):
+            report = msg['usage_report']
+    if report is None:
+        raise QuotaError('claude /usage output had no usage_report')
+    limits = (report.get('rate_limits') or {}).get('limits')
+    if not isinstance(limits, list):
+        raise QuotaError('claude /usage had no rate_limits.limits')
+    five, weekly, extra = None, None, []
+    for row in limits:
+        if not isinstance(row, dict) or not isinstance(row.get('percent'), (int, float)):
+            continue
+        w = {'used': float(row['percent']), 'resets_at': parse_ts(row.get('resets_at'))}
+        kind = row.get('kind')
+        if kind == 'session':
+            five = w
+        elif kind == 'weekly_all':
+            weekly = w
+        else:
+            scope = row.get('scope') or {}
+            label = ((scope.get('model') or {}).get('display_name')) if isinstance(scope, dict) else None
+            w.update(kind=kind, label=label, is_active=row.get('is_active'))
+            extra.append(w)
+    if weekly is None and five is None:
+        raise QuotaError('claude /usage had neither session nor weekly_all')
+    if five is None:
+        # No session entry means no active 5-hour window (0% used)
+        five = {'used': 0.0, 'resets_at': None, 'note': 'no active window'}
+    return make_reading('claude', 'claude -p /usage', five, weekly or empty_window(), extra)
+
+
+def fetch_claude():
+    cmd = ['claude', '-p', '/usage', '--output-format', 'stream-json', '--verbose',
+           '--no-session-persistence', '--strict-mcp-config', '--settings', '{"disableAllHooks": true}']
+    try:
+        p = subprocess.run(cmd, cwd=str(state_dir()), stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=90, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise QuotaError(f'claude /usage failed: {type(e).__name__}')
+    if p.returncode != 0:
+        raise QuotaError(f'claude /usage exited {p.returncode}')
+    return {'claude': parse_claude_usage(p.stdout)}
+
+
+def parse_codex_windows(text, source='LANES_CODEX_QUOTA_CMD'):
+    data = json.loads(text)
+    five = weekly = None
+    for w in data.get('windows') or []:
+        win = {'used': float(w['used_percent']), 'resets_at': parse_ts(w.get('resets_at'))}
+        if w.get('window_minutes') == 300:
+            five = win
+        elif w.get('window_minutes') == 10080:
+            weekly = win
+    if five is None and weekly is None:
+        raise QuotaError(f'{source} output had no 300 or 10080 minute window')
+    return make_reading('codex', source, five, weekly)
+
+
+def parse_codex_rpc(result):
+    """Parse the `result` object from Codex app-server `account/rateLimits/read`."""
+    if not isinstance(result, dict):
+        raise QuotaError('codex app-server returned invalid result')
+    by_id = result.get('rateLimitsByLimitId')
+    bucket = (by_id.get('codex') if isinstance(by_id, dict) else None) or result.get('rateLimits')
+    if not isinstance(bucket, dict):
+        raise QuotaError('codex app-server returned no rateLimits')
+    five = weekly = None
+    for key in ('primary', 'secondary'):
+        w = bucket.get(key)
+        if not isinstance(w, dict) or not isinstance(w.get('usedPercent'), (int, float)):
+            continue
+        win = {'used': float(w['usedPercent']), 'resets_at': parse_ts(w.get('resetsAt'))}
+        mins = w.get('windowDurationMins')
+        if mins == 300 or (mins is None and key == 'primary'):
+            five = win
+        elif mins == 10080 or (mins is None and key == 'secondary'):
+            weekly = win
+    if five is None and weekly is None:
+        raise QuotaError('codex app-server returned no 5h or weekly window')
+    return make_reading('codex', 'codex app-server', five, weekly)
+
+
+def _read_rpc_response(proc, target_id, deadline, buf):
+    fd = proc.stdout.fileno()
+    while True:
+        while b'\n' in buf:
+            raw, buf = buf.split(b'\n', 1)
+            line = raw.decode('utf-8', 'replace').strip()
+            if not line.startswith('{'):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get('id') == target_id:
+                return msg, buf
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise QuotaError('codex app-server timed out')
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise QuotaError('codex app-server timed out')
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            raise QuotaError('codex app-server exited before responding')
+        buf += chunk
+
+
+def fetch_codex_rpc(timeout=None):
+    timeout = CODEX_RPC_TIMEOUT if timeout is None else timeout
+    try:
+        proc = subprocess.Popen(
+            CODEX_APP_SERVER_CMD,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as e:
+        raise QuotaError(f'codex app-server failed to start: {type(e).__name__}')
+    deadline = time.monotonic() + timeout
+    buf = b''
+    try:
+        def send(obj):
+            proc.stdin.write((json.dumps(obj) + '\n').encode('utf-8'))
+            proc.stdin.flush()
+
+        send({'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'lanes', 'version': '0.1.0'}}})
+        init_resp, buf = _read_rpc_response(proc, 1, deadline, buf)
+        if init_resp.get('error'):
+            raise QuotaError('codex app-server initialize error')
+        send({'method': 'initialized', 'params': {}})
+        send({'id': 2, 'method': 'account/rateLimits/read', 'params': {}})
+        resp, _ = _read_rpc_response(proc, 2, deadline, buf)
+        if resp.get('error'):
+            raise QuotaError('codex app-server rateLimits error')
+        return {'codex': parse_codex_rpc(resp.get('result'))}
+    except (OSError, BrokenPipeError) as e:
+        raise QuotaError(f'codex app-server I/O failed: {type(e).__name__}')
+    finally:
+        for stream in (proc.stdin, proc.stdout):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        _terminate_proc(proc)
+
+
+def fetch_codex():
+    override = os.environ.get('LANES_CODEX_QUOTA_CMD', '').strip()
+    if override:
+        try:
+            cmd = shlex.split(override)
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=30, start_new_session=True)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            raise QuotaError(f'LANES_CODEX_QUOTA_CMD failed: {type(e).__name__}')
+        if p.returncode != 0:
+            raise QuotaError(f'LANES_CODEX_QUOTA_CMD exited {p.returncode}')
+        try:
+            return {'codex': parse_codex_windows(p.stdout)}
+        except (ValueError, KeyError, TypeError) as e:
+            raise QuotaError(f'LANES_CODEX_QUOTA_CMD invalid JSON: {type(e).__name__}')
+    return fetch_codex_rpc()
+
+
+def _bucket_window(b):
+    win = str(b.get('window') or '').lower()
+    bid = str(b.get('bucketId') or b.get('id') or '').lower()
+    if win in ('5h', 'five_hour', 'five-hour') or '5h' in bid or 'five' in bid:
+        return 'five_hour'
+    if win.startswith('week') or 'week' in bid:
+        return 'weekly'
+    return None
+
+
+def parse_antigravity_groups(groups, source):
+    """Convert retrieveUserQuotaSummary (CLIProxyAPI) or `agy usage --json` groups into lane readings."""
+    out = {}
+    for g in groups:
+        name = str(g.get('displayName') or g.get('name') or '').lower()
+        lane = 'agy-gemini' if 'gemini' in name else 'agy-claude' if 'claude' in name else None
+        if lane is None:
+            continue
+        wins = {'five_hour': None, 'weekly': None}
+        for b in g.get('buckets') or []:
+            key = _bucket_window(b)
+            frac = b.get('remainingFraction', b.get('remaining_fraction'))
+            if key is None or not isinstance(frac, (int, float)):
+                continue
+            wins[key] = {'used': round((1 - float(frac)) * 100, 1),
+                         'resets_at': parse_ts(b.get('resetTime', b.get('reset_time')))}
+        if wins['five_hour'] is None and wins['weekly'] is None:
+            continue
+        # When weekly quota is exhausted, upstream 5h bucket may still show full; clamp 5h to 100%
+        if wins['weekly'] and wins['weekly']['used'] >= 100 and wins['five_hour']:
+            wins['five_hour']['used'] = 100.0
+        out[lane] = make_reading(lane, source, wins['five_hour'], wins['weekly'])
+    return out
+
+
+def read_cpa_key():
+    """Read CLIProxyAPI remote-management.secret-key in memory only (never logged or passed as argv)."""
+    env = os.environ.get('LANES_CPA_KEY')
+    if env:
+        return env
+    if not CPA_CONF:
+        raise QuotaError('CLIProxyAPI config not configured')
+    try:
+        lines = Path(CPA_CONF).read_text().splitlines()
+    except OSError:
+        raise QuotaError('cannot read cliproxyapi.conf')
+    in_rm, value = False, None
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if re.match(r'^remote-management:\s*$', line):
+            in_rm = True
+            continue
+        if in_rm and not line[0].isspace():
+            break
+        m = re.match(r'^\s+secret-key:\s*(.*?)\s*$', line) if in_rm else None
+        if m:
+            v = m.group(1)
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
+                v = v[1:-1]
+            else:
+                v = v.split(' #')[0].strip()
+            value = v
+    if not value:
+        raise QuotaError('no remote-management.secret-key in cliproxyapi.conf')
+    if re.match(r'^\$2[abxy]?\$\d\d\$', value):
+        raise QuotaError('cliproxyapi.conf secret-key is bcrypt-hashed; skipping CPA request')
+    return value
+
+
+def _cpa_call(method, path, key, body=None, timeout=20):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(CPA_BASE + path, data=data, method=method)
+    req.add_header('Authorization', 'Bearer ' + key)
+    req.add_header('Content-Type', 'application/json')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise QuotaError(f'CLIProxyAPI {path} HTTP {e.code}') from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise QuotaError(f'CLIProxyAPI {path} unreachable: {type(e).__name__}') from None
+
+
+def fetch_agy_cpa(meta):
+    paused = meta.get('cpa_auth_failed_at', 0)
+    if now() - paused < CPA_AUTH_FAIL_PAUSE:
+        raise QuotaError('CLIProxyAPI management key previously rejected; paused')
+    key = read_cpa_key()
+    try:
+        files = _cpa_call('GET', '/v0/management/auth-files', key)
+    except QuotaError as e:
+        if 'HTTP 401' in str(e) or 'HTTP 403' in str(e):
+            meta['cpa_auth_failed_at'] = now()
+        raise
+    items = files.get('files') if isinstance(files, dict) else files
+    accounts = [f for f in (items or []) if isinstance(f, dict)
+                and str(f.get('provider') or f.get('type') or '').lower() == 'antigravity'
+                and not f.get('disabled')]
+    if not accounts:
+        raise QuotaError('no enabled antigravity account in CLIProxyAPI')
+    last_err = 'CLIProxyAPI returned no quota groups'
+    for acc in accounts:
+        project = acc.get('project_id')
+        if not project or acc.get('auth_index') is None:
+            last_err = 'antigravity account missing project_id or auth_index'
+            continue
+        groups = {}
+        for url in CPA_QUOTA_HOSTS:
+            body = {'authIndex': acc['auth_index'], 'method': 'POST', 'url': url,
+                    'header': {'Authorization': 'Bearer $TOKEN$', 'Content-Type': 'application/json',
+                               'User-Agent': CPA_UA},
+                    'data': json.dumps({'project': project})}
+            try:
+                resp = _cpa_call('POST', '/v0/management/api-call', key, body, timeout=30)
+            except QuotaError as e:
+                last_err = str(e)
+                continue
+            if resp.get('status_code') != 200:
+                last_err = f'retrieveUserQuotaSummary upstream {resp.get("status_code")}'
+                continue
+            try:
+                upstream = json.loads(resp.get('body') or '{}')
+            except ValueError:
+                continue
+            for g in upstream.get('groups') or []:
+                gname = str(g.get('displayName') or g.get('name') or '')
+                groups.setdefault(gname, g)
+            parsed = parse_antigravity_groups(groups.values(), 'CLIProxyAPI')
+            if 'agy-gemini' in parsed and 'agy-claude' in parsed:
+                return parsed
+        parsed = parse_antigravity_groups(groups.values(), 'CLIProxyAPI')
+        if parsed:
+            return parsed
+    raise QuotaError(last_err)
+
+
+def parse_agy_usage(text):
+    data = json.loads(text)
+    groups = (((data.get('command') or {}).get('data') or {}).get('groups')) or []
+    out = parse_antigravity_groups(groups, 'agy usage --json')
+    if not out:
+        raise QuotaError('agy usage output had no quota groups')
+    return out
+
+
+def fetch_agy_cli():
+    try:
+        p = subprocess.run(['agy', 'usage', '--json'], cwd=str(state_dir()), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=60, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise QuotaError(f'agy usage failed: {type(e).__name__}')
+    if p.returncode != 0:
+        raise QuotaError(f'agy usage exited {p.returncode}')
+    try:
+        return parse_agy_usage(p.stdout)
+    except ValueError:
+        raise QuotaError('agy usage returned invalid JSON')
+
+
+def _cpa_configured():
+    if os.environ.get('LANES_CPA_KEY'):
+        return True
+    return bool(CPA_CONF and Path(CPA_CONF).is_file())
+
+
+def fetch_agy(meta):
+    """Use optional CLIProxyAPI if configured, falling back to `agy usage --json`."""
+    if not _cpa_configured():
+        return fetch_agy_cli()
+    try:
+        return fetch_agy_cpa(meta)
+    except QuotaError as e:
+        cpa_err = str(e)
+    try:
+        out = fetch_agy_cli()
+    except QuotaError as e:
+        raise QuotaError(f'{cpa_err}; {e}')
+    for r in out.values():
+        r['note'] = f'CLIProxyAPI unavailable ({cpa_err}); fell back to agy usage'
+    return out
+
+
+FETCHERS = {
+    'claude': lambda meta: fetch_claude(),
+    'codex': lambda meta: fetch_codex(),
+    'agy': fetch_agy,
+}
+
+
+def _min_wait(source, smeta):
+    failures = smeta.get('failures', 0)
+    if source == 'claude':
+        if failures <= 0:
+            return CLAUDE_MIN_INTERVAL
+        return max(CLAUDE_MIN_INTERVAL, CLAUDE_BACKOFF[min(failures, len(CLAUDE_BACKOFF)) - 1])
+    return OTHER_FAIL_RETRY if failures > 0 else 0
+
+
+def _cache_path():
+    return state_dir() / 'quota.json'
+
+
+def load_cache():
+    c = read_json(_cache_path(), {})
+    c.setdefault('lanes', {})
+    c.setdefault('meta', {})
+    return c
+
+
+def refresh_source(source, force=False):
+    """Refresh one quota source under a per-source lock to deduplicate concurrent calls."""
+    with file_lock('quota-' + source):
+        cache = load_cache()
+        lanes = SOURCES[source]
+        ages = [now() - (cache['lanes'].get(l) or {}).get('fetched_at', 0) for l in lanes]
+        oks = [(cache['lanes'].get(l) or {}).get('ok') for l in lanes]
+        fresh = all(a < REFRESH_SECONDS for a in ages) and all(oks)
+        smeta = cache['meta'].setdefault(source, {})
+        since = now() - smeta.get('last_attempt', 0)
+        if (fresh and not force) or since < _min_wait(source, smeta):
+            return
+        smeta['last_attempt'] = now()
+        try:
+            got = FETCHERS[source](smeta)
+            smeta['failures'] = 0
+            smeta.pop('last_error', None)
+        except QuotaError as e:
+            got = {}
+            smeta['failures'] = smeta.get('failures', 0) + 1
+            smeta['last_error'] = str(e)
+        except Exception as e:  # Quota probe errors must not break scheduling
+            got = {}
+            smeta['failures'] = smeta.get('failures', 0) + 1
+            smeta['last_error'] = f'{type(e).__name__}'
+        with file_lock('quota-write'):
+            latest = load_cache()
+            latest['meta'][source] = smeta
+            for lane in lanes:
+                if lane in got:
+                    latest['lanes'][lane] = got[lane]
+                else:
+                    old = latest['lanes'].get(lane)
+                    err = smeta.get('last_error') or 'no reading for lane'
+                    if old and old.get('ok') and now() - old.get('fetched_at', 0) < STALE_LIMIT:
+                        old['refresh_error'] = err
+                    else:
+                        old = make_reading(lane, '-', error=err)
+                    latest['lanes'][lane] = old
+            write_json(_cache_path(), latest)
+
+
+def get_readings(force=False, sources=None):
+    for src in (sources or SOURCES):
+        refresh_source(src, force=force)
+    return load_cache()['lanes']
+
+
+# ---------------------------------------------------------------- Cooldowns
+
+def _cool_path():
+    return state_dir() / 'cooldowns.json'
+
+
+def load_cooldowns():
+    data = read_json(_cool_path(), {})
+    t = now()
+    return {k: v for k, v in data.items() if isinstance(v, dict) and v.get('until', 0) > t}
+
+
+def set_cool(lane, until, reason):
+    with file_lock('cool'):
+        data = read_json(_cool_path(), {})
+        data[lane] = {'until': until, 'until_iso': iso(until), 'reason': reason, 'set_at': now()}
+        write_json(_cool_path(), data)
+
+
+def clear_cool(lane):
+    with file_lock('cool'):
+        data = read_json(_cool_path(), {})
+        existed = data.pop(lane, None) is not None
+        write_json(_cool_path(), data)
+    return existed
+
+
+# ---------------------------------------------------------------- Scheduling
+
+def lane_state(lane, reading, cooldowns, t=None):
+    t = now() if t is None else t
+    st = {'lane': lane, 'known': False, 'blocked': False, 'reasons': [], 'recover_at': None,
+          'five_used': None, 'weekly_used': None, 'five_reset': None, 'weekly_reset': None,
+          'cooling_until': None}
+    cool = cooldowns.get(lane)
+    if cool:
+        st['cooling_until'] = cool['until']
+    if reading and reading.get('ok') and t - reading.get('fetched_at', 0) <= STALE_LIMIT:
+        st['known'] = True
+        blocking = []
+        for key, limit, label in (('five_hour', FIVE_H_LIMIT, '5h'), ('weekly', WEEKLY_LIMIT, 'weekly')):
+            w = reading.get(key) or {}
+            used, reset = w.get('used'), w.get('resets_at')
+            if used is not None and reset and reset <= t:
+                used = 0.0   # Window already passed its reset time
+            st['five_used' if key == 'five_hour' else 'weekly_used'] = used
+            st['five_reset' if key == 'five_hour' else 'weekly_reset'] = reset
+            if used is not None and used >= limit:
+                st['reasons'].append(f'{label} {used:.0f}% >= {limit:.0f}%')
+                blocking.append(reset)
+        if blocking:
+            st['blocked'] = True
+            known_resets = [r for r in blocking if r]
+            st['recover_at'] = max(known_resets) if len(known_resets) == len(blocking) else None
+    if cool:
+        st['blocked'] = True
+        st['reasons'].insert(0, f'cooling ({cool.get("reason") or "manual"})')
+        st['recover_at'] = max(cool['until'], st['recover_at'] or 0)
+    if not st['known'] and not cool:
+        err = (reading or {}).get('error') or 'no reading'
+        if reading and reading.get('ok'):
+            err = 'stale reading'
+        st['reasons'].append(f'unknown: {err}')
+    return st
+
+
+def plan(cls, states):
+    """Order lanes for a class: known-available lanes sorted by weekly usage ascending
+    (ties broken by class order), then unknown lanes; cooling or over-limit lanes skipped."""
+    orders = get_class_orders()
+    avail, unknown, skipped = [], [], []
+    for lane, tier in orders[cls]:
+        st = states[lane]
+        if st['blocked']:
+            skipped.append((lane, tier))
+        elif st['known']:
+            avail.append((lane, tier))
+        else:
+            unknown.append((lane, tier))
+    avail.sort(key=lambda item: (
+        (0, states[item[0]]['weekly_used']) if states[item[0]]['weekly_used'] is not None else (1, 0.0)
+    ))
+    return avail + unknown, skipped
+
+
+def all_states(readings, cooldowns=None):
+    cooldowns = load_cooldowns() if cooldowns is None else cooldowns
+    return {lane: lane_state(lane, readings.get(lane), cooldowns) for lane in LANES}
+
+
+# ---------------------------------------------------------------- Quota Exhaustion Detection
+
+QUOTA_RE = re.compile(r'''(
+      usage[\s_-]*limit
+    | rate[\s_-]*limit
+    | quota[\s_-]*(?:exceeded|exhausted|reached)
+    | (?:exceeded|exhausted)\s+(?:your\s+|the\s+)?(?:current\s+|daily\s+|weekly\s+)?(?:quota|capacity)
+    | insufficient[\s_-]*quota
+    | resource[\s_-]*exhausted
+    | too\s+many\s+requests
+    | hit\s+your\s+(?:usage\s+|weekly\s+|session\s+)?limit
+    | (?:session|weekly|5[\s-]*hour|daily)\s+(?:[\w-]+\s+){0,2}limit\s+(?:reached|exceeded|hit)
+    | out\s+of\s+(?:credits|quota)
+    | (?:http|status|code|error)[^\n\d]{0,12}429\b
+    | \b429\b[^\n]{0,24}(?:too\s+many|rate|quota|exhausted|limit)
+    | (?:额度|配额|限额|用量)[^\n]{0,8}?(?:用完|用尽|耗尽|不足|超限|超出|已满|上限|达到|没了|满了|告罄)
+    | (?:超出|超过|达到|用完了?|没有|耗尽)[^\n]{0,4}?(?:额度|配额|限额)
+    | 限流
+)''', re.I | re.X)
+
+
+def detect_quota(log_text, exit_code):
+    """Inspect the tail of the log: last 20 lines on non-zero exit, last 3 lines on exit 0."""
+    lines = [l for l in log_text.splitlines() if l.strip()]
+    tail = lines[-20:] if exit_code != 0 else lines[-3:]
+    for line in reversed(tail):
+        m = QUOTA_RE.search(line)
+        if m:
+            return line.strip()[:300]
+    return None
+
+
+def reset_hint_from_log(text, t=None):
+    """Extract a reset timestamp from log text (Unix seconds, ISO-8601, or relative `Resets in ...`)."""
+    t = now() if t is None else t
+    cands = []
+    for m in re.finditer(r'(?:reset\w*|\|)\D{0,20}?(\d{10})(?!\d)', text, re.I):
+        cands.append(float(m.group(1)))
+    for m in re.finditer(r'reset\w*\W{1,5}(\d{4}-\d\d-\d\d[T ][\d:]+(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)', text, re.I):
+        ts = parse_ts(m.group(1).replace(' ', 'T'))
+        if ts:
+            cands.append(ts)
+    for m in re.finditer(
+        r'(?:reset\w*|try\s+again|retry)\s+in\s+'
+        r'((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])(?![a-z])\s*)+)',
+        text, re.I,
+    ):
+        secs = 0
+        for num, unit in re.findall(r'(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])', m.group(1), re.I):
+            secs += int(num) * {'d': 86400, 'h': 3600, 'm': 60, 's': 1}[unit[0].lower()]
+        if secs > 0:
+            cands.append(t + secs)
+    cands = [c for c in cands if t < c < t + 8 * 86400]
+    return max(cands) if cands else None
+
+
+def cool_until_for(lane, log_text='', t=None):
+    """Determine cooldown expiry: reset hint in log > over-limit window reset > 1 hour fallback."""
+    t = now() if t is None else t
+    hint = reset_hint_from_log(log_text, t) if log_text else None
+    if hint:
+        return hint, 'reset time from log'
+    try:
+        readings = get_readings(force=True, sources=[LANE_SOURCE[lane]])
+    except Exception:
+        readings = {}
+    r = readings.get(lane)
+    if r and r.get('ok'):
+        windows = [(r.get('five_hour') or {}, FIVE_H_LIMIT), (r.get('weekly') or {}, WEEKLY_LIMIT)]
+        windows += [(w, WEEKLY_LIMIT) for w in r.get('extra') or []]
+        resets = [w.get('resets_at') for w, lim in windows
+                  if w.get('used') is not None and w['used'] >= lim and (w.get('resets_at') or 0) > t]
+        if resets:
+            return max(resets), 'reset time from quota reading'
+    return t + DEFAULT_COOL, 'default 1h cooldown'
+
+
+# ---------------------------------------------------------------- Task Execution
+
+def build_command(lane, tier, cwd, prompt, out_file, deadline):
+    model = MODELS[(lane, tier)]
+    if lane == 'claude':
+        return ['claude', '-p', '--model', model, '--dangerously-skip-permissions', prompt]
+    if lane == 'codex':
+        return ['codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check',
+                '-C', str(cwd), '-o', str(out_file), prompt]
+    if lane in ('agy-gemini', 'agy-claude'):
+        # agy requires -p=<prompt> joined as a single argument at the end
+        return ['agy', '--dangerously-skip-permissions', '--model', model,
+                '--print-timeout', f'{int(deadline)}s', '-p=' + prompt]
+    raise ValueError(lane)
+
+
+def stdout_is_report(lane):
+    return lane != 'codex'
+
+
+def tail_text(path, nbytes=65536):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            return f.read().decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def resolve_brun():
+    """Return path to `brun` if configured or on PATH, else None (use built-in runner)."""
+    if BRUN is not None:
+        if BRUN.lower() in ('', 'builtin', 'none'):
+            return None
+        p = Path(BRUN).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        return shutil.which(BRUN)
+    return shutil.which('brun')
+
+
+def attempt_log_path(name, lane, brun_bin=None):
+    brun_name = f'lanes-{name}-{lane}'
+    if brun_bin:
+        return BRUN_DIR / f'{brun_name}.log'
+    return logs_dir() / f'{brun_name}.log'
+
+
+def run_builtin(cmd, cwd, env, log_path, out_file=None, capture_stdout=False, total=900, stall=None):
+    """Built-in process runner with hard deadline, stall detection, process-group kill, and log tee."""
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if capture_stdout and out_file:
+        Path(out_file).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stall = total if stall is None else stall
+    start = time.monotonic()
+    deadline = start + total
+    last_output = start
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
+    except OSError as e:
+        msg = f'failed to start command: {e}\n'
+        log_path.write_text(msg)
+        return 127, f'ERROR {e}'
+
+    status = None
+    code = None
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    open_fds = [out_fd, err_fd]
+    out_cm = open(out_file, 'wb') if (capture_stdout and out_file) else contextlib.nullcontext()
+    try:
+        with open(log_path, 'wb') as log_f, out_cm as out_f:
+            while open_fds:
+                t = time.monotonic()
+                if t >= deadline:
+                    _terminate_proc(proc)
+                    code, status = 124, f'TIMEOUT {int(t - start)}s'
+                    break
+                if stall > 0 and (t - last_output) >= stall:
+                    _terminate_proc(proc)
+                    code, status = 124, f'STALL {int(t - last_output)}s'
+                    break
+                rem_total = deadline - t
+                rem_stall = (last_output + stall - t) if stall > 0 else rem_total
+                wait = max(0.01, min(rem_total, rem_stall, 0.25))
+                ready, _, _ = select.select(open_fds, [], [], wait)
+                for fd in ready:
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        open_fds.remove(fd)
+                        continue
+                    last_output = time.monotonic()
+                    log_f.write(chunk)
+                    log_f.flush()
+                    if out_f is not None and fd == out_fd:
+                        out_f.write(chunk)
+                        out_f.flush()
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    if code is None:
+        rem = max(0.1, deadline - time.monotonic())
+        try:
+            code = proc.wait(timeout=rem)
+            status = f'DONE exit={code} {int(time.monotonic() - start)}s'
+        except subprocess.TimeoutExpired:
+            _terminate_proc(proc)
+            code, status = 124, f'TIMEOUT {int(time.monotonic() - start)}s'
+    return code, status
+
+
+def run_attempt(lane, tier, cwd, prompt, name, attempt, total, stall):
+    brun_bin = resolve_brun()
+    brun_name = f'lanes-{name}-{lane}'
+    out_file = runs_dir() / f'{name}.{attempt}.{lane}.out'
+    try:
+        out_file.unlink()
+    except FileNotFoundError:
+        pass
+    cmd = build_command(lane, tier, cwd, prompt, out_file, total)
+    env = os.environ.copy()
+    started = now()
+    log_path = attempt_log_path(name, lane, brun_bin)
+    if brun_bin:
+        if stdout_is_report(lane):
+            # Save stdout to out_file as the report while stderr goes to the brun log
+            env['LANES_OUT'] = str(out_file)
+            shell = shutil.which('bash') or '/bin/sh'
+            if Path(shell).name == 'bash':
+                cmd = [shell, '-c', 'set -o pipefail; "$@" | tee "$LANES_OUT"', 'lanes-tee'] + cmd
+            else:
+                cmd = [sys.executable, '-c',
+                       'import os,subprocess,sys;'
+                       'p=subprocess.Popen(sys.argv[1:],stdout=subprocess.PIPE);'
+                       'out=open(os.environ["LANES_OUT"],"wb");'
+                       '[ (sys.stdout.buffer.write(c),sys.stdout.buffer.flush(),out.write(c),out.flush())'
+                       '  for c in iter(lambda:p.stdout.read(8192),b"") ];'
+                       'out.close();sys.exit(p.wait())'] + cmd
+        full = [brun_bin, '-n', brun_name, '-t', str(int(total)), '-s', str(int(stall)), '--'] + cmd
+        try:
+            p = subprocess.run(full, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            code, runner_out = p.returncode, p.stdout or ''
+        except OSError as e:
+            code, runner_out = 127, f'brun failed to start: {e}'
+        status_path = BRUN_DIR / f'{brun_name}.status'
+        status_line = tail_text(status_path, 4096).strip()
+        if not status_line and runner_out.strip():
+            status_line = runner_out.strip().splitlines()[-1]
+        log_tail = tail_text(log_path) or runner_out
+    else:
+        code, status_line = run_builtin(
+            cmd, cwd=cwd, env=env, log_path=log_path, out_file=out_file,
+            capture_stdout=stdout_is_report(lane), total=total, stall=stall,
+        )
+        log_tail = tail_text(log_path)
+    ended = now()
+    return {
+        'lane': lane, 'model': MODELS[(lane, tier)], 'started': started, 'ended': ended,
+        'exit_code': code, 'brun_status': status_line or '', 'log': str(log_path),
+        'out_file': str(out_file), 'log_tail': log_tail,
+    }
+
+
+def append_run(name, record):
+    path = runs_dir() / f'{name}.jsonl'
+    with open(path, 'a') as f:
+        f.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def write_report(name, att):
+    dest = runs_dir() / f'{name}.report.md'
+    text = ''
+    try:
+        text = Path(att['out_file']).read_text()
+    except OSError:
+        pass
+    if not text.strip():
+        text = (f'<!-- {att["lane"]} produced no report; log tail follows ({att["log"]}) -->\n\n```\n'
+                + '\n'.join(att['log_tail'].splitlines()[-60:]) + '\n```\n')
+    dest.write_text(text)
+    return dest
+
+
+def describe_unavailable(states, order):
+    lines = []
+    for lane, _ in order:
+        st = states[lane]
+        why = '; '.join(st['reasons']) or 'ready'
+        when = fmt_time(st['recover_at']) if st['recover_at'] else 'unknown'
+        lines.append(f'  {lane:<11} {why}; est. recovery: {when}')
+    return '\n'.join(lines)
+
+
+def cmd_run(args):
+    cwd = Path(args.cwd).expanduser().resolve()
+    if not cwd.is_dir():
+        print(f'lanes: --cwd is not a directory: {cwd}', file=sys.stderr)
+        return 2
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,80}', args.name):
+        print('lanes: --name may only contain letters, digits, dots, underscores, and hyphens', file=sys.stderr)
+        return 2
+    try:
+        brief = Path(args.brief).expanduser().read_text()
+    except OSError as e:
+        print(f'lanes: cannot read --brief: {e}', file=sys.stderr)
+        return 2
+    if not brief.strip():
+        print('lanes: --brief is empty', file=sys.stderr)
+        return 2
+    total = int(args.t)
+    stall = int(args.s) if args.s else total   # Default -s to -t (claude/agy -p may buffer until end)
+    try:
+        lock_cm = file_lock(f'run-{args.name}', blocking=False)
+        lock_cm.__enter__()
+    except BlockingIOError:
+        print(f'lanes: a run named {args.name} is already in progress', file=sys.stderr)
+        return 2
+    try:
+        return _run_locked(args, cwd, brief, total, stall)
+    finally:
+        lock_cm.__exit__(None, None, None)
+
+
+def _run_locked(args, cwd, brief, total, stall):
+    cls, name = args.cls, args.name
+    order = get_class_orders()[cls]
+    readings = get_readings()
+    states = all_states(readings)
+    queue, skipped = plan(cls, states)
+    if not queue:
+        print(f'lanes: no lanes available for class {cls} (all cooling or over limit):')
+        print(describe_unavailable(states, order))
+        return EXIT_ALL_UNAVAILABLE
+    for lane, _ in skipped:
+        print(f'lanes: skipping {lane}: {"; ".join(states[lane]["reasons"])}')
+    prompt, switches, attempt, last = brief, 0, 0, None
+    tried = set()
+    brun_bin = resolve_brun()
+    while True:
+        # Re-read cooldowns before each switch in case another session cooled a lane
+        cooldowns = load_cooldowns()
+        states = all_states(load_cache()['lanes'], cooldowns)
+        cands = [q for q in queue if q[0] not in tried and not states[q[0]]['blocked']]
+        nxt = cands[0] if cands else None
+        if nxt is None:
+            print(f'lanes: all lanes unavailable (switches {switches}):')
+            print(describe_unavailable(states, order))
+            if last:
+                write_report(name, last)
+            return EXIT_ALL_UNAVAILABLE
+        lane, tier = nxt
+        tried.add(lane)
+        attempt += 1
+        model = MODELS[(lane, tier)]
+        log_path = attempt_log_path(name, lane, brun_bin)
+        print(f'lanes: attempt {attempt} -> {lane}' + (f' ({model})' if model else '')
+              + f', log {log_path}', flush=True)
+        att = run_attempt(lane, tier, cwd, prompt, name, attempt, total, stall)
+        hit = detect_quota(att['log_tail'], att['exit_code'])
+        rec = {'name': name, 'class': cls, 'attempt': attempt, 'lane': lane, 'model': att['model'],
+               'cwd': str(cwd), 'start': iso(att['started']), 'end': iso(att['ended']),
+               'exit_code': att['exit_code'], 'brun_status': att['brun_status'][:300],
+               'quota_switch': bool(hit), 'log': att['log']}
+        if hit:
+            until, why = cool_until_for(lane, att['log_tail'])
+            set_cool(lane, until, f'run {name} quota exhausted')
+            rec.update(quota_evidence=hit, cooled_until=iso(until), cool_reason=why)
+            print(f'lanes: {lane} hit quota limit ({hit[:120]}), cooling until {fmt_time(until)}, switching lane',
+                  flush=True)
+            switches += 1
+            if not prompt.startswith(HANDOFF):
+                prompt = HANDOFF + '\n\n' + brief
+        append_run(name, rec)
+        last = att
+        if not hit:
+            break
+    report = write_report(name, last)
+    print(f'lanes run {name}: used {last["lane"]}'
+          + (f' ({last["model"]})' if last['model'] else '')
+          + f', switches {switches}, exit {last["exit_code"]}, report {report}')
+    return last['exit_code']
+
+
+# ---------------------------------------------------------------- Other Commands
+
+def cmd_status(args):
+    readings = get_readings()
+    cooldowns = load_cooldowns()
+    states = all_states(readings, cooldowns)
+    if args.json:
+        out = {}
+        for lane in LANES:
+            r = readings.get(lane) or {}
+            st = states[lane]
+            out[lane] = {
+                'five_hour': {'used_percent': st['five_used'] if st['known'] else (r.get('five_hour') or {}).get('used'),
+                              'resets_at': iso((r.get('five_hour') or {}).get('resets_at')),
+                              'note': (r.get('five_hour') or {}).get('note')},
+                'weekly': {'used_percent': st['weekly_used'] if st['known'] else (r.get('weekly') or {}).get('used'),
+                           'resets_at': iso((r.get('weekly') or {}).get('resets_at'))},
+                'cooling_until': iso(st['cooling_until']),
+                'cooling_reason': (cooldowns.get(lane) or {}).get('reason'),
+                'known': st['known'], 'blocked': st['blocked'], 'reasons': st['reasons'],
+                'source': r.get('source'), 'fetched_at': iso(r.get('fetched_at')),
+                'error': r.get('error') or r.get('refresh_error'), 'note': r.get('note'),
+            }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+    cols = (11, 7, 16, 7, 14)
+    print(' '.join([pad('lane', cols[0]), pad('5h used', cols[1], True), ' ' + pad('5h reset', cols[2]),
+                    pad('weekly', cols[3], True), ' ' + pad('weekly reset', cols[4]), 'status']))
+    for lane in LANES:
+        r = readings.get(lane) or {}
+        st = states[lane]
+        five, week = r.get('five_hour') or {}, r.get('weekly') or {}
+        f_used = st['five_used'] if st['known'] else five.get('used')
+        w_used = st['weekly_used'] if st['known'] else week.get('used')
+        f_reset = five.get('note') or fmt_time(five.get('resets_at'))
+        if st['cooling_until']:
+            state = f'cooling until {fmt_time(st["cooling_until"])}'
+        elif st['blocked']:
+            state = 'over limit: ' + '; '.join(st['reasons'])
+        elif st['known']:
+            state = 'ready'
+        else:
+            state = 'unknown: ' + (r.get('error') or 'no reading')
+        print(' '.join([pad(lane, cols[0]), pad(fmt_pct(f_used), cols[1], True), ' ' + pad(f_reset, cols[2]),
+                        pad(fmt_pct(w_used), cols[3], True), ' ' + pad(fmt_time(week.get('resets_at')), cols[4]),
+                        state]))
+    print()
+    for lane in LANES:
+        r = readings.get(lane) or {}
+        if r.get('fetched_at'):
+            age = int(now() - r['fetched_at'])
+            extra = ''
+            if r.get('note'):
+                extra = '; ' + r['note']
+            if r.get('refresh_error'):
+                extra += f'; last refresh failed: {r["refresh_error"]}'
+            print(f'  {lane}: source {r.get("source")}, {age}s ago{extra}')
+    return 0
+
+
+def cmd_cool(args):
+    if args.until:
+        try:
+            until = parse_until(args.until)
+        except ValueError as e:
+            print(f'lanes: {e}', file=sys.stderr)
+            return 2
+        why = 'manual'
+    else:
+        until, why = cool_until_for(args.lane)
+        why = 'manual (' + why + ')'
+    set_cool(args.lane, until, why)
+    print(f'lanes: {args.lane} cooling until {fmt_time(until)} ({iso(until)})')
+    return 0
+
+
+def cmd_uncool(args):
+    existed = clear_cool(args.lane)
+    print(f'lanes: {args.lane} ' + ('cooldown cleared' if existed else 'was not cooling'))
+    return 0
+
+
+def build_parser():
+    orders = get_class_orders()
+    p = argparse.ArgumentParser(
+        prog='lanes',
+        description='Schedule AI coding CLI tasks across Claude Code, Codex CLI, and Antigravity CLI based on live quota headroom.',
+    )
+    sub = p.add_subparsers(dest='cmd', required=True)
+    s = sub.add_parser(
+        'status',
+        help='Show 5-hour and weekly quota usage and cooldown state for all lanes',
+        description='Query (with 3-minute cache and per-source locking) and display quota usage and cooldowns for each lane.',
+    )
+    s.add_argument('--json', action='store_true', help='Print machine-readable JSON instead of a table')
+    s.set_defaults(func=cmd_status)
+    r = sub.add_parser(
+        'run',
+        help='Run a task on the best available lane for a class, failing over on quota exhaustion',
+        description='Select the best available lane for --class, run the brief in --cwd, and hand off to the next lane if a quota limit is hit.',
+    )
+    r.add_argument('--class', dest='cls', required=True, choices=sorted(orders),
+                   help='Task class controlling lane priority and model tier (default: hard, bulk, play)')
+    r.add_argument('--cwd', required=True, help='Working directory for the agent (use a disposable git worktree)')
+    r.add_argument('--brief', required=True, help='Path to the prompt/brief file')
+    r.add_argument('--name', required=True, help='Run name used for logs, JSONL history, and report files')
+    r.add_argument('-t', required=True, type=int, metavar='SECONDS',
+                   help='Hard deadline per lane attempt in seconds')
+    r.add_argument('-s', type=int, default=None, metavar='SECONDS',
+                   help='Stall timeout in seconds with no output (default: same as -t)')
+    r.set_defaults(func=cmd_run)
+    c = sub.add_parser(
+        'cool',
+        help='Manually put a lane into cooldown',
+        description='Mark a lane as cooling so `lanes run` skips it until the specified time.',
+    )
+    c.add_argument('lane', choices=LANES, help='Lane to cool')
+    c.add_argument('--until', help='Duration or timestamp (+2h, 14:30, 2026-12-14T09:00, Unix seconds); '
+                                   'defaults to the lane reset time or 1 hour')
+    c.set_defaults(func=cmd_cool)
+    u = sub.add_parser(
+        'uncool',
+        help='Clear a lane cooldown',
+        description='Remove an active cooldown so the lane can be scheduled immediately.',
+    )
+    u.add_argument('lane', choices=LANES, help='Lane to uncool')
+    u.set_defaults(func=cmd_uncool)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
