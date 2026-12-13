@@ -142,6 +142,7 @@ If `brun` is found on `PATH` (or set via `LANES_BRUN`), `lanes` delegates execut
 | `LANES_5H_LIMIT` | `90` | Skip a lane when 5-hour usage is `>=` this percentage |
 | `LANES_WEEKLY_LIMIT` | `95` | Skip a lane when weekly usage is `>=` this percentage |
 | `LANES_AGY_GEMINI_MODEL` | `gemini-4-neon-medium` | Model name for `agy-gemini` |
+| `LANES_CODEX_MODEL` | `gpt-6.3-astra` | Model name for `codex` (passed as `-m`) |
 | `LANES_AGY_OPUS_MODEL` | `claude-opus-5-5-high` | Model name for `agy-claude` (`opus` tier) |
 | `LANES_AGY_SONNET_MODEL` | `claude-sonnet-5-5-medium` | Model name for `agy-claude` (`sonnet` tier) |
 | `LANES_CODEX_QUOTA_CMD` | *(unset; uses `codex app-server`)* | Custom command printing `{"windows":[{"window_minutes":300,"used_percent":N,"resets_at":unix}, ...]}` |

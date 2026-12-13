@@ -75,7 +75,7 @@ MODELS = {
     ('agy-claude', 'opus'): os.environ.get('LANES_AGY_OPUS_MODEL', 'claude-opus-5-5-high'),
     ('agy-claude', 'sonnet'): os.environ.get('LANES_AGY_SONNET_MODEL', 'claude-sonnet-5-5-medium'),
     ('agy-gemini', None): os.environ.get('LANES_AGY_GEMINI_MODEL', 'gemini-4-neon-medium'),
-    ('codex', None): None,
+    ('codex', None): os.environ.get('LANES_CODEX_MODEL', 'gpt-6.3-astra'),
 }
 CLASS_ORDER = {
     'hard': [('claude', 'opus'), ('codex', None), ('agy-claude', 'opus'), ('agy-gemini', None)],
@@ -914,8 +914,10 @@ def build_command(lane, tier, cwd, prompt, out_file, deadline):
     if lane == 'claude':
         return ['claude', '-p', '--model', model, '--dangerously-skip-permissions', prompt]
     if lane == 'codex':
-        return ['codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check',
-                '-C', str(cwd), '-o', str(out_file), prompt]
+        cmd = ['codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check']
+        if model:
+            cmd += ['-m', model]
+        return cmd + ['-C', str(cwd), '-o', str(out_file), prompt]
     if lane in ('agy-gemini', 'agy-claude'):
         # agy requires -p=<prompt> joined as a single argument at the end
         return ['agy', '--dangerously-skip-permissions', '--model', model,

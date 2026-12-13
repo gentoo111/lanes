@@ -141,6 +141,7 @@ lanes uncool codex
 | `LANES_5H_LIMIT` | `90` | 5 小时已用 ≥ 此百分比时跳过 |
 | `LANES_WEEKLY_LIMIT` | `95` | 周已用 ≥ 此百分比时跳过 |
 | `LANES_AGY_GEMINI_MODEL` | `gemini-4-neon-medium` | `agy-gemini` 使用的模型名 |
+| `LANES_CODEX_MODEL` | `gpt-6.3-astra` | `codex` 使用的模型名（作为 `-m` 传入） |
 | `LANES_AGY_OPUS_MODEL` | `claude-opus-5-5-high` | `agy-claude`（`opus` 档）使用的模型名 |
 | `LANES_AGY_SONNET_MODEL` | `claude-sonnet-5-5-medium` | `agy-claude`（`sonnet` 档）使用的模型名 |
 | `LANES_CODEX_QUOTA_CMD` | *(未设置；使用 `codex app-server`)* | 自定义命令，输出 `{"windows":[{"window_minutes":300,"used_percent":N,"resets_at":unix}, ...]}` |
