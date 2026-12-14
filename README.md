@@ -116,6 +116,23 @@ If quota exhaustion is detected:
 
 Non-quota failures (for example, a build or test error returning exit code 1) do **not** trigger failover; `lanes` exits with that code immediately.
 
+## Token Usage
+
+After every attempt, lanes reads the token count from that CLI's own transcript and records it. The model is never asked to report its own usage.
+
+- **Claude Code**: each run gets a `--session-id`. Usage is summed from `~/.claude/projects/*/<id>.jsonl` plus the session's subagents. A message written more than once is counted once.
+- **Codex CLI**: lanes takes the last running total from the matching `~/.codex/sessions/**/rollout-*.jsonl`.
+- **Antigravity**: no per-run token record has been found yet, so these attempts show `tokens unknown`.
+
+Each attempt adds one row to `~/.local/state/lanes/usage.jsonl`. Every row uses the same fields: input (uncached), cache read, cache write, output and total.
+
+```bash
+lanes usage                      # recent attempts as a table
+lanes usage --transcript FILE    # measure any Claude Code session or subagent transcript the same way
+```
+
+Totals count every request's full context, including cache reads. A long session therefore costs far more than its final context size. Use `--transcript` to put a directly dispatched subagent on the same scale as a lanes run.
+
 ## Process Runner
 
 If `brun` is found on `PATH` (or set via `LANES_BRUN`), `lanes` delegates execution to it. Otherwise `lanes` uses its built-in Python runner, which enforces:

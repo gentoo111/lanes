@@ -78,7 +78,7 @@ class Base(unittest.TestCase):
             return out
         return fetch
 
-    def _build(self, lane, tier, cwd, prompt, out_file, deadline):
+    def _build(self, lane, tier, cwd, prompt, out_file, deadline, session_id=None):
         return [sys.executable, str(FAKES / 'fake_agent.py'), lane, self.behaviour[lane], prompt]
 
     def states(self):
@@ -673,3 +673,53 @@ class ParserTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class UsageTest(Base):
+    def test_claude_transcript_counts_each_message_once_with_subagents(self):
+        main = self.tmp / 'sess.jsonl'
+        u1 = {'input_tokens': 2, 'cache_read_input_tokens': 100, 'cache_creation_input_tokens': 10, 'output_tokens': 5}
+        line = json.dumps({'message': {'id': 'm1', 'model': 'claude-opus-5-5', 'usage': u1}})
+        main.write_text(line + '\n' + line + '\n')  # one message written twice (two content blocks)
+        sub = self.tmp / 'sess' / 'subagents'
+        sub.mkdir(parents=True)
+        (sub / 'agent-x.jsonl').write_text(json.dumps({'message': {'id': 'm2', 'usage': u1}}) + '\n')
+        u = L.claude_transcript_usage([main, sub / 'agent-x.jsonl'])
+        self.assertEqual(u['messages'], 2)
+        self.assertEqual(u['cache_read'], 200)
+        self.assertEqual(u['total'], 2 * (2 + 100 + 10 + 5))
+
+    def test_codex_session_usage_reads_last_running_total(self):
+        home = self.tmp / 'home'
+        start = time.time()
+        day = L.dt.datetime.fromtimestamp(start)
+        d = home / '.codex' / 'sessions' / f'{day:%Y}' / f'{day:%m}' / f'{day:%d}'
+        d.mkdir(parents=True)
+        iso_now = L.dt.datetime.fromtimestamp(start, L.dt.timezone.utc).isoformat()
+        tot = lambda n: json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+            'total_token_usage': {'input_tokens': n, 'cached_input_tokens': n // 2, 'output_tokens': 7,
+                                  'total_tokens': n + 7}}}})
+        (d / 'rollout-a.jsonl').write_text('\n'.join([
+            json.dumps({'type': 'session_meta', 'payload': {'cwd': str(self.tmp), 'timestamp': iso_now}}),
+            tot(100), tot(400)]) + '\n')
+        saved = os.environ.get('HOME')
+        os.environ['HOME'] = str(home)
+        try:
+            u = L.codex_session_usage(self.tmp, start, time.time() + 1)
+        finally:
+            os.environ['HOME'] = saved
+        self.assertEqual(u['total'], 407)
+        self.assertEqual(u['cache_read'], 200)
+        self.assertEqual(u['input'], 200)
+
+    def test_run_writes_a_usage_row_per_attempt(self):
+        repo, brief = self.make_repo()
+        code, out = self.run_lanes('run', '--class', 'bulk', '--cwd', str(repo), '--brief', str(brief),
+                                   '--name', 'u1', '-t', '30')
+        self.assertEqual(code, 0, out)
+        self.assertIn('tokens unknown', out)  # agy keeps no per-run token record
+        rows = [json.loads(x) for x in (L.STATE_DIR / 'usage.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['name'], 'u1')
+        self.assertIn('usage', rows[0])
+

@@ -926,10 +926,11 @@ def cool_until_for(lane, log_text='', t=None):
 
 # ---------------------------------------------------------------- Task Execution
 
-def build_command(lane, tier, cwd, prompt, out_file, deadline):
+def build_command(lane, tier, cwd, prompt, out_file, deadline, session_id=None):
     model = MODELS[(lane, tier)]
     if lane == 'claude':
-        return ['claude', '-p', '--model', model, '--dangerously-skip-permissions', prompt]
+        sid = ['--session-id', session_id] if session_id else []
+        return ['claude', '-p', '--model', model, '--dangerously-skip-permissions'] + sid + [prompt]
     if lane == 'codex':
         cmd = ['codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check']
         if model:
@@ -940,6 +941,120 @@ def build_command(lane, tier, cwd, prompt, out_file, deadline):
         return ['agy', '--dangerously-skip-permissions', '--model', model,
                 '--print-timeout', f'{int(deadline)}s', '-p=' + prompt]
     raise ValueError(lane)
+
+
+# ---------------------------------------------------------------- Token Usage
+# Each attempt's tokens, read afterwards from the CLI's own transcript (nothing is asked of the
+# model). One shape for every source: input (uncached), cache_read, cache_write, output, total.
+
+def usage_path():
+    return state_dir() / 'usage.jsonl'
+
+
+def claude_transcript_usage(paths):
+    """Sum a Claude Code transcript (and its subagents): one usage per message id, the last seen."""
+    per_msg = {}
+    models = set()
+    for path in paths:
+        try:
+            fh = open(path, errors='replace')
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    msg = json.loads(line).get('message') or {}
+                except ValueError:
+                    continue
+                u = msg.get('usage')
+                if not isinstance(u, dict):
+                    continue
+                if msg.get('model'):
+                    models.add(msg['model'])
+                per_msg[(str(path), msg.get('id') or len(per_msg))] = u
+    if not per_msg:
+        return None
+    out = {'input': 0, 'cache_read': 0, 'cache_write': 0, 'output': 0}
+    for u in per_msg.values():
+        out['input'] += int(u.get('input_tokens') or 0)
+        out['cache_read'] += int(u.get('cache_read_input_tokens') or 0)
+        out['cache_write'] += int(u.get('cache_creation_input_tokens') or 0)
+        out['output'] += int(u.get('output_tokens') or 0)
+    out['total'] = sum(out.values())
+    out['messages'] = len(per_msg)
+    out['source'] = 'claude transcript'
+    if models:
+        out['models'] = sorted(models)
+    return out
+
+
+def claude_session_files(session_id):
+    root = Path.home() / '.claude' / 'projects'
+    files = list(root.glob(f'*/{session_id}.jsonl'))
+    for f in list(files):
+        files += sorted((f.parent / session_id / 'subagents').glob('*.jsonl'))
+    return files
+
+
+def codex_session_usage(cwd, started, ended):
+    """The last running total of the codex exec session that ran in cwd within this attempt."""
+    root = Path.home() / '.codex' / 'sessions'
+    best = None
+    for day in {dt.datetime.fromtimestamp(t) for t in (started, ended)}:
+        d = root / f'{day:%Y}' / f'{day:%m}' / f'{day:%d}'
+        for f in d.glob('rollout-*.jsonl'):
+            try:
+                if f.stat().st_mtime < started - 5:
+                    continue
+                with open(f, errors='replace') as fh:
+                    first = json.loads(fh.readline() or '{}')
+                    meta = first.get('payload') or {}
+                    if first.get('type') != 'session_meta' or meta.get('cwd') != str(cwd):
+                        continue
+                    ts = dt.datetime.fromisoformat(meta.get('timestamp', '').replace('Z', '+00:00')).timestamp()
+                    if not (started - 60 <= ts <= ended + 5):
+                        continue
+                    total = None
+                    for line in fh:
+                        if '"token_count"' in line:
+                            info = (json.loads(line).get('payload') or {}).get('info') or {}
+                            total = info.get('total_token_usage') or total
+            except (OSError, ValueError):
+                continue
+            if total and (best is None or ts > best[0]):
+                best = (ts, total)
+    if not best:
+        return None
+    t = best[1]
+    cached = int(t.get('cached_input_tokens') or 0)
+    return {'input': int(t.get('input_tokens') or 0) - cached, 'cache_read': cached,
+            'cache_write': int(t.get('cache_write_input_tokens') or 0),
+            'output': int(t.get('output_tokens') or 0), 'total': int(t.get('total_tokens') or 0),
+            'source': 'codex session'}
+
+
+def attempt_usage(lane, att, cwd):
+    try:
+        if lane == 'claude' and att.get('session_id'):
+            return claude_transcript_usage(claude_session_files(att['session_id']))
+        if lane == 'codex':
+            return codex_session_usage(cwd, att['started'], att['ended'])
+    except Exception as e:  # usage is a record, never a reason to fail the run
+        return {'error': str(e)[:200]}
+    return None  # agy: no per-run token record found yet
+
+
+def fmt_tokens(n):
+    return f'{n / 1e6:.2f}M' if n >= 1e6 else f'{n / 1e3:.0f}k'
+
+
+def usage_brief(u):
+    if not u or 'total' not in u:
+        return 'tokens unknown'
+    return (f'tokens {fmt_tokens(u["total"])} (in {fmt_tokens(u["input"])}, cache read {fmt_tokens(u["cache_read"])}, '
+            f'cache write {fmt_tokens(u["cache_write"])}, out {fmt_tokens(u["output"])})')
 
 
 def stdout_is_report(lane):
@@ -1056,7 +1171,8 @@ def run_attempt(lane, tier, cwd, prompt, name, attempt, total, stall):
         out_file.unlink()
     except FileNotFoundError:
         pass
-    cmd = build_command(lane, tier, cwd, prompt, out_file, total)
+    session_id = str(uuid.uuid4()) if lane == 'claude' else None
+    cmd = build_command(lane, tier, cwd, prompt, out_file, total, session_id)
     env = os.environ.copy()
     started = now()
     log_path = attempt_log_path(name, lane, brun_bin)
@@ -1097,7 +1213,7 @@ def run_attempt(lane, tier, cwd, prompt, name, attempt, total, stall):
     return {
         'lane': lane, 'model': MODELS[(lane, tier)], 'started': started, 'ended': ended,
         'exit_code': code, 'brun_status': status_line or '', 'log': str(log_path),
-        'out_file': str(out_file), 'log_tail': log_tail,
+        'out_file': str(out_file), 'log_tail': log_tail, 'session_id': session_id,
     }
 
 
@@ -1204,6 +1320,16 @@ def _run_locked(args, cwd, brief, total, stall):
                'cwd': str(cwd), 'start': iso(att['started']), 'end': iso(att['ended']),
                'exit_code': att['exit_code'], 'brun_status': att['brun_status'][:300],
                'quota_switch': bool(hit), 'log': att['log']}
+        usage = attempt_usage(lane, att, cwd)
+        rec['usage'] = usage
+        if att.get('session_id'):
+            rec['session_id'] = att['session_id']
+        with open(usage_path(), 'a') as f:
+            f.write(json.dumps({'name': name, 'class': cls, 'lane': lane, 'model': att['model'],
+                                'start': rec['start'], 'end': rec['end'],
+                                'seconds': int(att['ended'] - att['started']), 'usage': usage},
+                               ensure_ascii=False) + '\n')
+        print(f'lanes: attempt {attempt} on {lane}: {usage_brief(usage)}', flush=True)
         if hit:
             until, why = cool_until_for(lane, att['log_tail'])
             set_cool(lane, until, f'run {name} quota exhausted')
@@ -1306,6 +1432,34 @@ def cmd_uncool(args):
     return 0
 
 
+def cmd_usage(args):
+    if args.transcript:
+        files = [Path(x).expanduser() for x in args.transcript]
+        for f in list(files):  # a session's own subagents count with it
+            if f.suffix == '.jsonl':
+                files += sorted((f.parent / f.stem / 'subagents').glob('*.jsonl'))
+        u = claude_transcript_usage(files)
+        print(json.dumps(u, ensure_ascii=False) if args.json else usage_brief(u))
+        return 0 if u else 1
+    rows = []
+    try:
+        with open(usage_path()) as f:
+            rows = [json.loads(l) for l in f if l.strip()]
+    except (OSError, ValueError):
+        pass
+    rows = rows[-args.last:]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    print(f'{"name":<22} {"lane":<11} {"model":<16} {"min":>5} {"total":>8} {"in":>7} {"c.read":>8} {"c.write":>8} {"out":>7}')
+    for r in rows:
+        u = r.get('usage') or {}
+        cell = (lambda k: fmt_tokens(u[k]) if k in u else '-')
+        print(f'{r["name"][:22]:<22} {r["lane"]:<11} {str(r.get("model") or "-")[:16]:<16} {r.get("seconds", 0) / 60:>5.0f} '
+              f'{cell("total"):>8} {cell("input"):>7} {cell("cache_read"):>8} {cell("cache_write"):>8} {cell("output"):>7}')
+    return 0
+
+
 def build_parser():
     orders = get_class_orders()
     p = argparse.ArgumentParser(
@@ -1353,6 +1507,17 @@ def build_parser():
     )
     u.add_argument('lane', choices=LANES, help='Lane to uncool')
     u.set_defaults(func=cmd_uncool)
+    g = sub.add_parser(
+        'usage',
+        help='Show recorded token usage per run attempt, or measure a Claude Code transcript',
+        description='List the token usage recorded for recent lanes run attempts, read from each CLI\'s own '
+                    'transcript. --transcript measures any Claude Code session or subagent transcript the same way, '
+                    'for comparing lanes runs with directly dispatched subagents.',
+    )
+    g.add_argument('--last', type=int, default=20, help='How many recent attempts to list (default 20)')
+    g.add_argument('--transcript', nargs='+', help='Claude Code transcript .jsonl file(s) to measure')
+    g.add_argument('--json', action='store_true', help='Print machine-readable JSON')
+    g.set_defaults(func=cmd_usage)
     return p
 
 

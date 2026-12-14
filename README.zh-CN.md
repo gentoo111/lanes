@@ -115,6 +115,23 @@ lanes uncool codex
 
 非额度原因的失败不会换线，直接返回该代理的退出码。
 
+## Token 用量
+
+每次尝试结束后，lanes 从该 CLI 自己的会话记录里读出用量并记下来，不靠模型自报。
+
+- **Claude Code**：每次运行带一个 `--session-id`。用量是 `~/.claude/projects/*/<id>.jsonl` 加上该会话所有子代理的合计；同一条消息写了多次，只算一次。
+- **Codex CLI**：读对应 `~/.codex/sessions/**/rollout-*.jsonl` 里最后一次的累计值。
+- **Antigravity**：还没找到按次的 token 记录，这类尝试显示 `tokens unknown`。
+
+每次尝试在 `~/.local/state/lanes/usage.jsonl` 写一行。每行字段相同：未缓存输入、缓存读、缓存写、输出、合计。
+
+```bash
+lanes usage                      # 最近几次尝试，表格形式
+lanes usage --transcript 文件    # 用同一口径量任意 Claude Code 会话或子代理的记录
+```
+
+合计里包含每次请求的完整上下文，缓存读也算在内，所以长会话的消耗远大于它最后的上下文大小。要把直接派的子代理和 lanes 运行放在同一口径下比较，用 `--transcript`。
+
 ## 进程运行器
 
 如果 `PATH` 上有 `brun`（或通过 `LANES_BRUN` 指定），`lanes` 会继续使用它；否则自动使用内置 Python 运行器，提供相同的保障：
