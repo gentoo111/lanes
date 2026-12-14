@@ -868,14 +868,29 @@ QUOTA_RE = re.compile(r'''(
 )''', re.I | re.X)
 
 
+# An agent that stops itself at a quota guard exits 0 with a handoff, e.g. Codex's codex-quota-guard:
+# "Paused at the mandatory 95% quota threshold. Steps 4 and 5 remain incomplete." (2026-12-14, fk-unify-state).
+PAUSE_RE = re.compile(r'''(
+      paus\w*\b[^\n]{0,60}\b(?:quota|usage)\b
+    | (?:quota|usage)[\s_-]*(?:threshold|guard|checkpoint)
+    | (?:after|until|awaiting)\s+quota\s+recovery
+    | quota\s+recovery\s+is\s+registered
+)''', re.I | re.X)
+
+
 def detect_quota(log_text, exit_code):
-    """Inspect the tail of the log: last 20 lines on non-zero exit, last 3 lines on exit 0."""
+    """Inspect the tail of the log: last 20 lines on non-zero exit, last 3 lines on exit 0; on exit 0 also the
+    last 40 lines for an agent's own quota pause (its final message precedes the CLI's closing lines)."""
     lines = [l for l in log_text.splitlines() if l.strip()]
     tail = lines[-20:] if exit_code != 0 else lines[-3:]
     for line in reversed(tail):
         m = QUOTA_RE.search(line)
         if m:
             return line.strip()[:300]
+    if exit_code == 0:
+        for line in reversed(lines[-40:]):
+            if PAUSE_RE.search(line):
+                return line.strip()[:300]
     return None
 
 

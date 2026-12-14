@@ -145,6 +145,13 @@ class QuotaRegexTest(unittest.TestCase):
         self.assertIsNotNone(L.detect_quota(body, 1))
         self.assertIsNotNone(L.detect_quota('ok\nError: RESOURCE_EXHAUSTED\n', 0))
 
+    def test_exit_zero_agent_quota_pause_hands_off(self):
+        # Codex's quota guard stops the agent and exits 0 with a handoff (fk-unify-state, 2026-12-14).
+        body = ('**Paused at the mandatory 95% quota threshold. Steps 4 and 5 remain incomplete.**\n'
+                + '\n'.join(f'- item {i}' for i in range(8)) + '\nhook: Stop\ntokens used\n195,255\n')
+        self.assertIsNotNone(L.detect_quota(body, 0))
+        self.assertIsNone(L.detect_quota('Fixed the quota reader and the usage table.\nAll tests pass.\ndone\n', 0))
+
     def test_only_tail_is_checked(self):
         body = 'rate limit hit earlier\n' + '\n'.join(f'line {i}' for i in range(40))
         self.assertIsNone(L.detect_quota(body, 1))
