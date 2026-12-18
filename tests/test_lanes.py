@@ -299,6 +299,17 @@ class ThresholdTest(Base):
         L.clear_cool('agy-gemini')
         self.assertEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
 
+    def test_inferred_cooling_superseded_by_later_reading(self):
+        L.set_cool('agy-gemini', time.time() + 86400, 'run x quota exhausted')
+        data = json.loads(L._cool_path().read_text())
+        data['agy-gemini']['set_at'] = time.time() - 3600   # the 429 was an hour ago
+        L._cool_path().write_text(json.dumps(data))
+        self.assertEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
+        L.set_cool('agy-gemini', time.time() + 86400, 'manual')   # a manual cooldown still holds
+        data = json.loads(L._cool_path().read_text()); data['agy-gemini']['set_at'] = time.time() - 3600
+        L._cool_path().write_text(json.dumps(data))
+        self.assertNotEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
+
     def test_expired_cooling_ignored(self):
         L.set_cool('agy-gemini', time.time() - 1, 'old')
         self.assertEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))

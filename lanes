@@ -783,6 +783,9 @@ def clear_cool(lane):
 
 # ---------------------------------------------------------------- Scheduling
 
+COOL_SUPERSEDE_AFTER = 600   # a reading must be this much newer than an inferred cooldown to override it
+
+
 def lane_state(lane, reading, cooldowns, t=None):
     t = now() if t is None else t
     st = {'lane': lane, 'known': False, 'blocked': False, 'reasons': [], 'recover_at': None,
@@ -808,6 +811,14 @@ def lane_state(lane, reading, cooldowns, t=None):
             st['blocked'] = True
             known_resets = [r for r in blocking if r]
             st['recover_at'] = max(known_resets) if len(known_resets) == len(blocking) else None
+    if cool and st['known'] and not st['blocked'] and str(cool.get('reason', '')).startswith('run ') \
+            and reading.get('fetched_at', 0) > cool.get('set_at', 0) + COOL_SUPERSEDE_AFTER:
+        # A cooldown a run inferred from a quota error is a guess; a live reading taken well after it that
+        # shows the lane under its limits wins (12-18: a CPA-backed Codex lane stayed "cooling" to the weekly
+        # reset for days after one 429, while its accounts had quota again within hours).
+        st['reasons'].append(f'cooldown ({cool.get("reason")}) superseded by a later reading under the limits')
+        st['cooling_until'] = None
+        cool = None
     if cool:
         st['blocked'] = True
         st['reasons'].insert(0, f'cooling ({cool.get("reason") or "manual"})')
