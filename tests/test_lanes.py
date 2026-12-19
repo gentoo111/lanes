@@ -305,10 +305,17 @@ class ThresholdTest(Base):
         data['agy-gemini']['set_at'] = time.time() - 3600   # the 429 was an hour ago
         L._cool_path().write_text(json.dumps(data))
         self.assertEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
-        L.set_cool('agy-gemini', time.time() + 86400, 'manual')   # a manual cooldown still holds
+        L.set_cool('agy-gemini', time.time() + 86400, 'manual')   # owner 12-20: a later live reading beats manual too
         data = json.loads(L._cool_path().read_text()); data['agy-gemini']['set_at'] = time.time() - 3600
         L._cool_path().write_text(json.dumps(data))
+        self.assertEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
+        L.set_cool('agy-gemini', time.time() + 86400, 'manual')   # but a cooldown set just now still holds
         self.assertNotEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
+        L.clear_cool('agy-gemini')
+
+    def test_codex_auth_error_is_named(self):
+        import inspect
+        self.assertIn('codex login invalid', inspect.getsource(L))
 
     def test_expired_cooling_ignored(self):
         L.set_cool('agy-gemini', time.time() - 1, 'old')

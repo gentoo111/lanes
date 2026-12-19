@@ -463,7 +463,11 @@ def fetch_codex_rpc(timeout=None):
         send({'id': 2, 'method': 'account/rateLimits/read', 'params': {}})
         resp, _ = _read_rpc_response(proc, 2, deadline, buf)
         if resp.get('error'):
-            raise QuotaError('codex app-server rateLimits error')
+            # Say why: a revoked login looks like "no quota" if only the error class is shown (12-20).
+            msg = str((resp.get('error') or {}).get('message') or '')
+            if 'token_revoked' in msg or 'invalidated oauth token' in msg or '401' in msg:
+                raise QuotaError('codex login invalid (OAuth token revoked/401): run `codex login`')
+            raise QuotaError('codex app-server rateLimits error: ' + msg[:160])
         return {'codex': parse_codex_rpc(resp.get('result'))}
     except (OSError, BrokenPipeError) as e:
         raise QuotaError(f'codex app-server I/O failed: {type(e).__name__}')
@@ -811,12 +815,13 @@ def lane_state(lane, reading, cooldowns, t=None):
             st['blocked'] = True
             known_resets = [r for r in blocking if r]
             st['recover_at'] = max(known_resets) if len(known_resets) == len(blocking) else None
-    if cool and st['known'] and not st['blocked'] and str(cool.get('reason', '')).startswith('run ') \
-            and reading.get('fetched_at', 0) > cool.get('set_at', 0) + COOL_SUPERSEDE_AFTER:
+    if cool and st['known'] and reading.get('fetched_at', 0) > cool.get('set_at', 0) + COOL_SUPERSEDE_AFTER:
+        # Owner 12-20: the live reading always wins over a stored cooldown, manual ones included. Official resets
+        # move, so a cooldown is only a guess made at one moment; when blocked, recover_at comes from the reading.
         # A cooldown a run inferred from a quota error is a guess; a live reading taken well after it that
         # shows the lane under its limits wins (12-18: a CPA-backed Codex lane stayed "cooling" to the weekly
         # reset for days after one 429, while its accounts had quota again within hours).
-        st['reasons'].append(f'cooldown ({cool.get("reason")}) superseded by a later reading under the limits')
+        st['reasons'].append(f'cooldown ({cool.get("reason")}) superseded by a later live reading')
         st['cooling_until'] = None
         cool = None
     if cool:
