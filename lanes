@@ -950,7 +950,7 @@ QUOTA_RE = re.compile(r'''(
 # "Paused at the mandatory 95% quota threshold. Steps 4 and 5 remain incomplete." (2026-12-14, fk-unify-state).
 PAUSE_RE = re.compile(r'''(
       paus\w*\b[^\n]{0,60}\b(?:quota|usage)\b
-    | (?:quota|usage)[\s_-]*(?:threshold|guard|checkpoint)
+    | (?<![\w/.-])(?:quota|usage)\s+(?:threshold|guard|checkpoint)\b(?![\w/.-])   # prose only: not codex-quota-guard/scripts (12-20 false 75)
     | (?:after|until|awaiting)\s+quota\s+recovery
     | quota\s+recovery\s+is\s+registered
 )''', re.I | re.X)

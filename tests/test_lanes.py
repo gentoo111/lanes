@@ -321,6 +321,11 @@ class ThresholdTest(Base):
         self.assertEqual(w['weekly']['used'], 8.0)
         self.assertEqual(w['weekly']['resets_at'], 1798322707)
 
+    def test_quota_guard_path_is_not_a_pause(self):
+        log = 'line\n/bin/zsh -lc "python3 $HOME/.codex/skills/codex-quota-guard/scripts/guard.py complete"\nok\ndone\n'
+        self.assertIsNone(L.detect_quota(log, 0))
+        self.assertIsNotNone(L.detect_quota('x\nPausing at the quota guard checkpoint\nbye\n', 0))
+
     def test_codex_auth_error_is_named(self):
         import inspect
         self.assertIn('codex login invalid', inspect.getsource(L))
