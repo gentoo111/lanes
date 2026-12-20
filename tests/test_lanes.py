@@ -313,6 +313,14 @@ class ThresholdTest(Base):
         self.assertNotEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
         L.clear_cool('agy-gemini')
 
+    def test_wham_usage_parsed(self):
+        w = L.parse_wham_usage({'rate_limit': {
+            'primary_window': {'used_percent': 52, 'limit_window_seconds': 18000, 'reset_at': 1797735907},
+            'secondary_window': {'used_percent': 8, 'limit_window_seconds': 604800, 'reset_at': 1798322707}}})
+        self.assertEqual(w['five']['used'], 52.0)
+        self.assertEqual(w['weekly']['used'], 8.0)
+        self.assertEqual(w['weekly']['resets_at'], 1798322707)
+
     def test_codex_auth_error_is_named(self):
         import inspect
         self.assertIn('codex login invalid', inspect.getsource(L))
@@ -588,6 +596,8 @@ class ParserTest(unittest.TestCase):
         self.assertIsNone(r2['weekly']['used'])
 
     def test_codex_rpc_protocol_and_timeout(self):
+        self.addCleanup(setattr, L, 'codex_uses_cpa', L.codex_uses_cpa)
+        L.codex_uses_cpa = lambda: False   # this test drives the app-server path
         fake_srv = (
             'import json, sys\n'
             'for line in sys.stdin:\n'

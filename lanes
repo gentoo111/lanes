@@ -496,7 +496,69 @@ def fetch_codex():
             return {'codex': parse_codex_windows(p.stdout)}
         except (ValueError, KeyError, TypeError) as e:
             raise QuotaError(f'LANES_CODEX_QUOTA_CMD invalid JSON: {type(e).__name__}')
+    if codex_uses_cpa():
+        return {'codex': fetch_codex_cpa()}
     return fetch_codex_rpc()
+
+
+def codex_uses_cpa():
+    """Codex runs through CLIProxyAPI when ~/.codex/config.toml selects that provider."""
+    try:
+        text = (Path.home() / '.codex' / 'config.toml').read_text()
+    except OSError:
+        return False
+    return bool(re.search(r'^\s*model_provider\s*=\s*"cliproxyapi"', text, re.M))
+
+
+def parse_wham_usage(j):
+    rl = (j or {}).get('rate_limit') or {}
+    out = {}
+    for key, name in (('primary_window', 'five'), ('secondary_window', 'weekly')):
+        w = rl.get(key)
+        if isinstance(w, dict) and isinstance(w.get('used_percent'), (int, float)):
+            secs = w.get('limit_window_seconds')
+            if secs == 604800:
+                name = 'weekly'
+            elif secs == 18000:
+                name = 'five'
+            out[name] = {'used': float(w['used_percent']), 'resets_at': parse_ts(w.get('reset_at'))}
+    return out
+
+
+def fetch_codex_cpa(auth_dir=None):
+    """Owner 12-20: read each CPA Codex account's live usage (the same endpoint Codex itself shows).
+    CPA rotates accounts, so the lane is as available as its least-used enabled account.
+    Tokens stay in memory: never logged, never passed on a command line."""
+    auth_dir = Path(auth_dir or os.environ.get('LANES_CPA_AUTH_DIR') or (Path.home() / '.cli-proxy-api'))
+    accounts, errors = [], []
+    for f in sorted(auth_dir.glob('codex-*.json')):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            errors.append('unreadable auth file'); continue
+        if d.get('disabled') or not d.get('access_token'):
+            continue
+        req = urllib.request.Request('https://chatgpt.com/backend-api/wham/usage', headers={
+            'Authorization': 'Bearer ' + d['access_token'], 'ChatGPT-Account-Id': d.get('account_id') or '',
+            'User-Agent': 'codex-cli', 'Accept': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                w = parse_wham_usage(json.load(r))
+        except urllib.error.HTTPError as e:
+            errors.append(f'HTTP {e.code}'); continue
+        except (OSError, ValueError) as e:
+            errors.append(type(e).__name__); continue
+        if w:
+            accounts.append(w)
+    if not accounts:
+        raise QuotaError('CPA codex accounts unreadable: ' + (', '.join(errors) or 'no enabled codex-*.json'))
+    def load(w):
+        return max((w.get('weekly') or {}).get('used') or 0, (w.get('five') or {}).get('used') or 0)
+    best = min(accounts, key=load)
+    r = make_reading('codex', 'CPA codex accounts (wham/usage)', best.get('five'), best.get('weekly'))
+    r['note'] = f'{len(accounts)} CPA account(s), weekly used ' + ', '.join(
+        f"{(a.get('weekly') or {}).get('used', 0):.0f}%" for a in accounts) + '; showing the least used'
+    return r
 
 
 def _bucket_window(b):
