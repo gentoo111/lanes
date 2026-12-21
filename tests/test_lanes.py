@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,8 @@ def reading(lane, five=10, weekly=10, five_reset=None, weekly_reset=None, ok=Tru
     t = time.time()
     if not ok:
         return L.make_reading(lane, 'fake', error='simulated read failure')
+    if lane == 'copilot':
+        return L.parse_copilot({'quota_snapshots': {'premium_interactions': {'percent_remaining': 90}}})
     return L.make_reading(lane, 'fake',
                           {'used': five, 'resets_at': five_reset or t + 3600},
                           {'used': weekly, 'resets_at': weekly_reset or t + 86400})
@@ -43,6 +46,10 @@ def reading(lane, five=10, weekly=10, five_reset=None, weekly_reset=None, ok=Tru
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='lanes-test-'))
+        which = shutil.which
+        cli = patch.object(shutil, 'which', side_effect=lambda name: '/fake/copilot' if name == 'copilot' else which(name))
+        cli.start()
+        self.addCleanup(cli.stop)
         self.saved = {
             k: getattr(L, k)
             for k in ('STATE_DIR', 'CONFIG_PATH', 'BRUN', 'BRUN_DIR', 'FETCHERS', 'build_command',
@@ -174,9 +181,9 @@ class OrderingTest(Base):
     def test_class_orders(self):
         st = self.states()
         self.assertEqual(L.plan('hard', st)[0],
-                         [('claude', 'opus'), ('codex', None), ('agy-claude', 'opus'), ('agy-gemini', None)])
+                         [('claude', 'opus'), ('codex', None), ('agy-claude', 'opus'), ('agy-gemini', None), ('copilot', None)])
         self.assertEqual(L.plan('bulk', st)[0],
-                         [('agy-gemini', None), ('codex', None), ('agy-claude', 'sonnet'), ('claude', 'sonnet')])
+                         [('agy-gemini', None), ('codex', None), ('agy-claude', 'sonnet'), ('claude', 'sonnet'), ('copilot', None)])
         self.assertEqual(L.plan('play', st)[0],
                          [('agy-gemini', None), ('agy-claude', 'sonnet'), ('codex', None), ('claude', 'sonnet')])
 
@@ -187,7 +194,7 @@ class OrderingTest(Base):
         self.readings['agy-gemini'] = reading('agy-gemini', weekly=20)
         order, _ = L.plan('hard', self.states())
         # Lower weekly usage comes first; ties (codex and agy-gemini at 20%) follow hard class order
-        self.assertEqual(order, [('codex', None), ('agy-gemini', None), ('claude', 'opus'), ('agy-claude', 'opus')])
+        self.assertEqual(order, [('codex', None), ('agy-gemini', None), ('claude', 'opus'), ('agy-claude', 'opus'), ('copilot', None)])
 
     def test_custom_config_order_and_class(self):
         L.CONFIG_PATH.write_text(json.dumps({
@@ -201,7 +208,7 @@ class OrderingTest(Base):
         self.assertEqual(L.plan('fast', st)[0], [('agy-gemini', None), ('claude', 'sonnet')])
         # Unspecified default classes remain intact
         self.assertEqual(L.plan('bulk', st)[0],
-                         [('agy-gemini', None), ('codex', None), ('agy-claude', 'sonnet'), ('claude', 'sonnet')])
+                         [('agy-gemini', None), ('codex', None), ('agy-claude', 'sonnet'), ('claude', 'sonnet'), ('copilot', None)])
 
     def test_models(self):
         self.assertEqual(L.MODELS[('claude', 'opus')], 'opus')
@@ -266,7 +273,7 @@ class ThresholdTest(Base):
         self.assertIn(('claude', 'opus'), skipped)
         self.assertNotIn(('claude', 'opus'), order)
         self.assertIn(('agy-claude', 'opus'), order)
-        self.assertEqual(order[-1], ('agy-claude', 'opus'))
+        self.assertEqual(order[-2:], [('agy-claude', 'opus'), ('copilot', None)])
 
     def test_configurable_thresholds(self):
         L.FIVE_H_LIMIT = 70.0
@@ -289,7 +296,7 @@ class ThresholdTest(Base):
         st = self.states()
         self.assertFalse(st['agy-gemini']['known'])
         order, _ = L.plan('bulk', st)
-        self.assertEqual(order, [('codex', None), ('claude', 'sonnet'), ('agy-gemini', None), ('agy-claude', 'sonnet')])
+        self.assertEqual(order, [('codex', None), ('claude', 'sonnet'), ('copilot', None), ('agy-gemini', None), ('agy-claude', 'sonnet')])
 
     def test_cooling_is_skipped(self):
         L.set_cool('agy-gemini', time.time() + 600, 'test')
@@ -335,11 +342,58 @@ class ThresholdTest(Base):
         self.assertEqual(L.plan('bulk', self.states())[0][0], ('agy-gemini', None))
 
 
+class CopilotTest(Base):
+    def test_command_and_default_priority(self):
+        cmd = self.saved['build_command']('copilot', None, self.tmp, 'do it', None, 30)
+        self.assertEqual(cmd[0], 'copilot')
+        self.assertEqual(cmd[-2:], ['-p', 'do it'])
+        self.assertIn('--allow-all-tools', cmd)
+        for cls, delta in [('bulk', -1), ('hard', 1)]:
+            order = L.CLASS_ORDER[cls]
+            self.assertEqual(order.index(('copilot', None)), order.index(('codex', None)) + delta)
+
+    def test_monthly_status_and_exhaustion(self):
+        r = L.parse_copilot({'quota_reset_date': '2099-01-01', 'quota_snapshots': {
+            'premium_interactions': {'percent_remaining': 0}, 'chat': {'unlimited': True}}})
+        self.readings['copilot'] = r
+        _, out = self.run_lanes('status', '--json')
+        row = json.loads(out)['copilot']
+        self.assertEqual(row['monthly']['used_percent'], 100)
+        self.assertIsNone(row['weekly']['used_percent'])
+        self.assertTrue(row['blocked'])
+        self.assertEqual(L.cool_until_for('copilot')[0], L.parse_ts('2099-01-01T00:00:00Z'))
+        self.assertIn('chat unlimited', self.run_lanes('status')[1])
+
+    def test_unknown_on_missing_or_failed_probe(self):
+        for pct in (None, -1, 101, True, '100'):
+            with self.assertRaises(L.QuotaError):
+                L.parse_copilot({'quota_snapshots': {'premium_interactions': {'percent_remaining': pct}}})
+        self.assertTrue(self.states()['copilot']['known'])
+        self.readings['copilot'] = reading('copilot', ok=False)
+        L.refresh_source('copilot', force=True)
+        self.assertFalse(self.states()['copilot']['known'])
+
+    def test_missing_copilot_skipped(self):
+        with patch.object(shutil, 'which', return_value=None):
+            self.assertIn(('copilot', None), L.plan('bulk', self.states())[1])
+
+    def test_prefer_and_switch(self):
+        self.behaviour['copilot'] = 'premium'
+        repo, brief = self.make_repo()
+        code, out = self.run_lanes('run', '--prefer', 'copilot', '--class', 'bulk',
+                                   '--cwd', str(repo), '--brief', str(brief), '--name', 'cp', '-t', '30')
+        self.assertEqual(code, 0, out)
+        self.assertIn('attempt 1 -> copilot', out)
+        self.assertIn('copilot', L.load_cooldowns())
+        self.assertTrue((self.prompts / 'agy-gemini.txt').read_text().startswith(L.HANDOFF))
+
+
 class RunTest(Base):
     def test_all_unavailable_returns_75(self):
         t = time.time()
         for lane in L.LANES:
             self.readings[lane] = reading(lane, five=95, five_reset=t + 1800)
+        self.readings['copilot']['monthly'] = {'used': 100, 'resets_at': t + 1800}
         repo, brief = self.make_repo()
         code, out = self.run_lanes('run', '--class', 'bulk', '--cwd', str(repo), '--brief', str(brief),
                                    '--name', 'all-off', '-t', '30')

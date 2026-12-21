@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lanes: schedule AI coding CLI tasks across claude, codex, agy-gemini, and agy-claude.
+"""lanes: schedule AI coding CLI tasks across claude, codex, copilot, agy-gemini, and agy-claude.
 
 Standard library only. Subcommands:
   lanes status [--json]
@@ -65,11 +65,12 @@ WEEKLY_LIMIT = float(os.environ.get('LANES_WEEKLY_LIMIT', '95'))
 DEFAULT_COOL = 3600
 EXIT_ALL_UNAVAILABLE = 75
 
-LANES = ('claude', 'codex', 'agy-gemini', 'agy-claude')
-SOURCES = {'claude': ('claude',), 'codex': ('codex',), 'agy': ('agy-gemini', 'agy-claude')}
+LANES = ('claude', 'codex', 'copilot', 'agy-gemini', 'agy-claude')
+SOURCES = {'claude': ('claude',), 'codex': ('codex',), 'copilot': ('copilot',), 'agy': ('agy-gemini', 'agy-claude')}
 LANE_SOURCE = {lane: src for src, lanes in SOURCES.items() for lane in lanes}
 
 MODELS = {
+    ('copilot', None): None,
     ('claude', 'opus'): 'opus',
     ('claude', 'sonnet'): 'sonnet',
     ('agy-claude', 'opus'): os.environ.get('LANES_AGY_OPUS_MODEL', 'claude-opus-5-5-high'),
@@ -78,8 +79,8 @@ MODELS = {
     ('codex', None): os.environ.get('LANES_CODEX_MODEL', 'gpt-6.3-astra'),
 }
 CLASS_ORDER = {
-    'hard': [('claude', 'opus'), ('codex', None), ('agy-claude', 'opus'), ('agy-gemini', None)],
-    'bulk': [('agy-gemini', None), ('codex', None), ('agy-claude', 'sonnet'), ('claude', 'sonnet')],
+    'hard': [('claude', 'opus'), ('codex', None), ('copilot', None), ('agy-claude', 'opus'), ('agy-gemini', None)],
+    'bulk': [('agy-gemini', None), ('copilot', None), ('codex', None), ('agy-claude', 'sonnet'), ('claude', 'sonnet')],
     'play': [('agy-gemini', None), ('agy-claude', 'sonnet'), ('codex', None), ('claude', 'sonnet')],
 }
 HANDOFF = (
@@ -745,7 +746,42 @@ def fetch_agy(meta):
     return out
 
 
+def parse_copilot(data):
+    snapshots = data.get('quota_snapshots') or {}
+    premium = snapshots.get('premium_interactions') or {}
+    remaining = premium.get('percent_remaining')
+    if type(remaining) not in (int, float) or not 0 <= remaining <= 100:
+        raise QuotaError('missing or invalid premium quota')
+    reset = data.get('quota_reset_date_utc') or data.get('quota_reset_date')
+    if isinstance(reset, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', reset):
+        reset += 'T00:00:00Z'
+    r = make_reading('copilot', 'gh api /copilot_internal/user')
+    r['monthly'] = {'used': 100 - remaining, 'resets_at': parse_ts(reset)}
+    notes = []
+    for key in ('chat', 'completions'):
+        item = snapshots.get(key) or {}
+        pct = item.get('percent_remaining')
+        if item.get('unlimited'):
+            notes.append(f'{key} unlimited')
+        elif type(pct) in (int, float) and 0 <= pct <= 100:
+            notes.append(f'{key} {pct:g}% left')
+    r['note'] = ', '.join(notes)
+    return r
+
+
+def fetch_copilot():
+    env = os.environ.copy()
+    if env.get('COPILOT_GITHUB_TOKEN'):
+        env['GH_TOKEN'] = env['COPILOT_GITHUB_TOKEN']
+    p = subprocess.run(['gh', 'api', '/copilot_internal/user'], env=env,
+                       capture_output=True, text=True, timeout=12)
+    if p.returncode:
+        raise QuotaError('Copilot quota unavailable via gh api')
+    return {'copilot': parse_copilot(json.loads(p.stdout))}
+
+
 FETCHERS = {
+    'copilot': lambda meta: fetch_copilot(),
     'claude': lambda meta: fetch_claude(),
     'codex': lambda meta: fetch_codex(),
     'agy': fetch_agy,
@@ -806,7 +842,7 @@ def refresh_source(source, force=False):
                 else:
                     old = latest['lanes'].get(lane)
                     err = smeta.get('last_error') or 'no reading for lane'
-                    if old and old.get('ok') and now() - old.get('fetched_at', 0) < STALE_LIMIT:
+                    if lane != 'copilot' and old and old.get('ok') and now() - old.get('fetched_at', 0) < STALE_LIMIT:
                         old['refresh_error'] = err
                     else:
                         old = make_reading(lane, '-', error=err)
@@ -873,6 +909,14 @@ def lane_state(lane, reading, cooldowns, t=None):
             if used is not None and used >= limit:
                 st['reasons'].append(f'{label} {used:.0f}% >= {limit:.0f}%')
                 blocking.append(reset)
+        if lane == 'copilot':
+            monthly = reading.get('monthly') or {}
+            used, reset = monthly.get('used'), monthly.get('resets_at')
+            if used is None or (reset and reset <= t):
+                st['known'] = False
+            elif used >= 100:
+                st['reasons'].append('monthly premium exhausted')
+                blocking.append(reset)
         if blocking:
             st['blocked'] = True
             known_resets = [r for r in blocking if r]
@@ -895,6 +939,9 @@ def lane_state(lane, reading, cooldowns, t=None):
         if reading and reading.get('ok'):
             err = 'stale reading'
         st['reasons'].append(f'unknown: {err}')
+    if lane == 'copilot' and not shutil.which('copilot'):
+        st['blocked'] = True
+        st['reasons'].append('Copilot CLI not installed')
     return st
 
 
@@ -1009,6 +1056,8 @@ def cool_until_for(lane, log_text='', t=None):
     r = readings.get(lane)
     if r and r.get('ok'):
         windows = [(r.get('five_hour') or {}, FIVE_H_LIMIT), (r.get('weekly') or {}, WEEKLY_LIMIT)]
+        if lane == 'copilot':
+            windows.append((r.get('monthly') or {}, 100))
         windows += [(w, WEEKLY_LIMIT) for w in r.get('extra') or []]
         resets = [w.get('resets_at') for w, lim in windows
                   if w.get('used') is not None and w['used'] >= lim and (w.get('resets_at') or 0) > t]
@@ -1024,6 +1073,8 @@ def build_command(lane, tier, cwd, prompt, out_file, deadline, session_id=None):
     if lane == 'claude':
         sid = ['--session-id', session_id] if session_id else []
         return ['claude', '-p', '--model', model, '--dangerously-skip-permissions'] + sid + [prompt]
+    if lane == 'copilot':
+        return ['copilot', '--no-auto-update', '--allow-all-tools', '--silent', '-p', prompt]
     if lane == 'codex':
         cmd = ['codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check']
         if model:
@@ -1409,6 +1460,12 @@ def _run_locked(args, cwd, brief, total, stall):
               + f', log {log_path}', flush=True)
         att = run_attempt(lane, tier, cwd, prompt, name, attempt, total, stall)
         hit = detect_quota(att['log_tail'], att['exit_code'])
+        if lane == 'copilot' and not hit:
+            tail = att['log_tail'].splitlines()[-20 if att['exit_code'] else -3:]
+            if re.search(r'(?i)(?:exceeded|exhausted|reached|used up).{0,40}(?:premium requests?|AI credits?)'
+                         r'|(?:premium requests?|AI credits?).{0,30}(?:exhausted|limit reached|quota exceeded)'
+                         r'|no (?:more |remaining )?(?:premium requests?|AI credits?)', '\n'.join(tail)):
+                hit = 'Copilot premium quota exhausted'
         rec = {'name': name, 'class': cls, 'attempt': attempt, 'lane': lane, 'model': att['model'],
                'cwd': str(cwd), 'start': iso(att['started']), 'end': iso(att['ended']),
                'exit_code': att['exit_code'], 'brun_status': att['brun_status'][:300],
@@ -1466,6 +1523,12 @@ def cmd_status(args):
                 'source': r.get('source'), 'fetched_at': iso(r.get('fetched_at')),
                 'error': r.get('error') or r.get('refresh_error'), 'note': r.get('note'),
             }
+            if lane == 'copilot':
+                monthly = r.get('monthly') or {}
+                out[lane]['monthly'] = {
+                    'used_percent': monthly.get('used') if st['known'] else None,
+                    'resets_at': iso(monthly.get('resets_at')),
+                }
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     cols = (11, 7, 16, 7, 14)
@@ -1480,12 +1543,18 @@ def cmd_status(args):
         f_reset = five.get('note') or fmt_time(five.get('resets_at'))
         if st['cooling_until']:
             state = f'cooling until {fmt_time(st["cooling_until"])}'
+        elif lane == 'copilot' and 'Copilot CLI not installed' in st['reasons']:
+            state = 'Copilot CLI not installed'
         elif st['blocked']:
             state = 'over limit: ' + '; '.join(st['reasons'])
         elif st['known']:
             state = 'ready'
         else:
             state = 'unknown: ' + (r.get('error') or 'no reading')
+        if lane == 'copilot' and st['known']:
+            monthly = r['monthly']
+            state += (f"; monthly premium {100 - monthly['used']:g}% left"
+                      f", resets {fmt_time(monthly['resets_at'])}")
         print(' '.join([pad(lane, cols[0]), pad(fmt_pct(f_used), cols[1], True), ' ' + pad(f_reset, cols[2]),
                         pad(fmt_pct(w_used), cols[3], True), ' ' + pad(fmt_time(week.get('resets_at')), cols[4]),
                         state]))
@@ -1557,12 +1626,12 @@ def build_parser():
     orders = get_class_orders()
     p = argparse.ArgumentParser(
         prog='lanes',
-        description='Schedule AI coding CLI tasks across Claude Code, Codex CLI, and Antigravity CLI based on live quota headroom.',
+        description='Schedule AI coding CLI tasks across Claude Code, Codex CLI, GitHub Copilot CLI, and Antigravity CLI based on live quota headroom.',
     )
     sub = p.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser(
         'status',
-        help='Show 5-hour and weekly quota usage and cooldown state for all lanes',
+        help='Show 5-hour, weekly and monthly quota usage and cooldown state for all lanes',
         description='Query (with 3-minute cache and per-source locking) and display quota usage and cooldowns for each lane.',
     )
     s.add_argument('--json', action='store_true', help='Print machine-readable JSON instead of a table')

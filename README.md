@@ -2,13 +2,13 @@
 
 English | [中文](README.zh-CN.md)
 
-A single-file Python 3 scheduler for running non-interactive AI coding tasks across **Claude Code**, **Codex CLI**, and **Antigravity CLI** (`agy`) based on live quota headroom.
+A single-file Python 3 scheduler for running non-interactive AI coding tasks across **Claude Code**, **Codex CLI**, **GitHub Copilot CLI**, and **Antigravity CLI** (`agy`) based on live quota headroom.
 
 ## The Problem
 
-If you pay for multiple AI coding subscriptions, each one enforces its own rolling 5-hour and weekly rate limits. Manually checking which subscription still has headroom—and recovering when an agent dies halfway through a task with a `429` or `usage limit reached` error—gets old fast.
+If you pay for multiple AI coding subscriptions, each one enforces its own usage limits. Manually checking which subscription still has headroom—and recovering when an agent dies halfway through a task with a `429` or `usage limit reached` error—gets old fast.
 
-`lanes` checks each CLI's current 5-hour and weekly usage, dispatches your task to whichever lane has the most headroom for that task class, and if a lane hits a quota limit mid-run, puts that lane into cooldown and hands the half-finished worktree to the next lane automatically.
+`lanes` checks each CLI's current quota usage, dispatches your task to whichever lane has the most headroom for that task class, and if a lane hits a quota limit mid-run, puts that lane into cooldown and hands the half-finished worktree to the next lane automatically.
 
 ## Requirements
 
@@ -17,9 +17,10 @@ If you pay for multiple AI coding subscriptions, each one enforces its own rolli
 - One or more of:
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`)
   - [Codex CLI](https://github.com/openai/codex) (`codex`)
+  - GitHub Copilot CLI (`copilot`)
   - Antigravity CLI (`agy`)
 
-You do not need all three installed—any missing CLI is simply marked `unknown` and skipped or tried last.
+You do not need all four installed—any missing CLI is simply marked `unknown` and skipped or tried last.
 
 ## Install
 
@@ -39,7 +40,7 @@ lanes --help
 
 ## Quick Start
 
-Check current 5-hour and weekly usage across all lanes:
+Check current quota usage across all lanes:
 
 ```bash
 lanes status
@@ -68,14 +69,17 @@ lanes cool claude --until 14:30
 lanes uncool codex
 ```
 
-## The Four Lanes
+## The Five Lanes
 
 | Lane | Execution command | Quota reader | Default model |
 |---|---|---|---|
 | `claude` | `claude -p --model <opus\|sonnet> --dangerously-skip-permissions "<prompt>"` | `claude -p /usage --output-format stream-json ...` (min 180s interval + backoff on failure) | `hard`: `opus`; `bulk`/`play`: `sonnet` |
 | `codex` | `codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -C <dir> -o <report> "<prompt>"` | Built-in `codex app-server` JSON-RPC (`account/rateLimits/read`, 12s timeout); overridable via `LANES_CODEX_QUOTA_CMD` | CLI default |
+| `copilot` | `copilot --no-auto-update --allow-all-tools --silent -p "<prompt>"` | `gh api /copilot_internal/user` | CLI default |
 | `agy-gemini` | `agy --dangerously-skip-permissions --model <model> --print-timeout <sec>s -p="<prompt>"` | `agy usage --json` (or optional local CLIProxyAPI management API if configured), Gemini group | `gemini-4-neon-medium` |
 | `agy-claude` | Same as above | Same as above, Claude group | `hard`: `claude-opus-5-5-high`; `bulk`/`play`: `claude-sonnet-5-5-medium` |
+
+Install the official CLI with `npm install -g @github/copilot`. Reuse your GitHub sign-in or run `copilot login` if prompted. Use `lanes run --prefer copilot --class bulk` with the usual task arguments. Keep `gh` and Copilot on the same account. `lanes status` reports monthly premium headroom and reset time separately, or `unknown` if unavailable. Exhausted monthly quota skips the lane. Custom class lists override the defaults, so include `"copilot"` in each applicable list.
 
 - **Quota caching & locking**: Readings are cached in `$LANES_STATE_DIR/quota.json` for 3 minutes (`180s`). Per-source file locks prevent concurrent `lanes` invocations from hammering the same CLI. Readings older than 15 minutes are treated as `unknown`.
 - **Optional CLIProxyAPI**: `lanes` works out of the box without CLIProxyAPI. If you run CLIProxyAPI locally and configure `LANES_CPA_CONF` (or have `/opt/homebrew/etc/cliproxyapi.conf` or `LANES_CPA_KEY`), `lanes` reads the management key in memory only, skips bcrypt-hashed keys without sending a request (avoiding IP bans), and falls back to `agy usage --json` on any error.
@@ -87,10 +91,10 @@ When `lanes run --class <class>` picks a lane:
 1. Lanes currently in cooldown, or at/above the 5-hour (`90%`) or weekly (`95%`) threshold, are skipped.
 2. The remaining lanes are tried in the **class priority order** below (or your own order from `config.json`). Put the quota you want burned first at the top: usage percentages are not comparable across plans of different sizes (10% of a large plan can be more work than 80% of a small one).
 3. Set `"sort": "weekly"` in `config.json` (or `LANES_SORT=weekly`) to instead try the lane with the least weekly usage first, ties broken by class order. Default class orders:
-   - `hard`: `claude(opus)` → `codex` → `agy-claude(opus)` → `agy-gemini`
-   - `bulk`: `agy-gemini` → `codex` → `agy-claude(sonnet)` → `claude(sonnet)`
+   - `hard`: `claude(opus)` → `codex` → `copilot` → `agy-claude(opus)` → `agy-gemini`
+   - `bulk`: `agy-gemini` → `copilot` → `codex` → `agy-claude(sonnet)` → `claude(sonnet)`
    - `play`: `agy-gemini` → `agy-claude(sonnet)` → `codex` → `claude(sonnet)`
-4. Lanes with `unknown` quota are placed after all known-available lanes.
+4. In weekly mode, lanes with weekly readings come first, followed by monthly-only Copilot and then lanes with unknown quota.
 
 You can override class orders or define custom classes in `~/.config/lanes/config.json`:
 
@@ -150,7 +154,7 @@ If `brun` is found on `PATH` (or set via `LANES_BRUN`), `lanes` delegates execut
 - `cooldowns.json` — active manual and automatic cooldowns
 - `logs/lanes-<name>-<lane>.log` — full stdout+stderr logs (when using the built-in runner)
 - `runs/<name>.jsonl` — append-only attempt history (lane, model, timestamps, exit code, failover details)
-- `runs/<name>.report.md` — final report (`codex -o` output, or stdout for `claude`/`agy`)
+- `runs/<name>.report.md` — final report (`codex -o` output, or stdout for `claude`/`agy`/`copilot`)
 
 ### Configuration
 

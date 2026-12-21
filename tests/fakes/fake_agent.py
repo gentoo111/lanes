@@ -21,6 +21,9 @@ if behaviour == 'ok':
         f.write(f'hello from {lane}\n')
     print(f'# {lane} report\nwrote hello.txt')
     sys.exit(0)
+if behaviour == 'premium':
+    print('You have exhausted your premium requests.', file=sys.stderr)
+    sys.exit(1)
 if behaviour == 'quota':
     print('working...')
     print("ERROR: You've hit your usage limit. Try again later.", file=sys.stderr)
